@@ -3872,6 +3872,11 @@ async function _pullSyncStateAttempt() {
     return { tables, tombstones };
 }
 
+// Session snapshot, not a live read. Without { force: true } this returns the
+// first successful pull of this tab session (page load or sign-in), and later
+// confirmed saves do NOT refresh it. Anything that must see current server
+// state, including checking that a save landed, passes { force: true }.
+// Making the unforced call in-flight only is backlogged, see todo.md.
 async function _pullSyncState(options) {
   if (options && options.force) {
     // A Trash refresh must wait for an active snapshot rather than clearing
@@ -3933,8 +3938,10 @@ async function _pullSyncState(options) {
   }
 }
 
-async function sbFetchAll(table) {
-  const pulled = await _pullSyncState();
+// Default reads the tab's session snapshot (see _pullSyncState). Pass
+// { fresh: true } for a forced pull that reflects saves made since page load.
+async function sbFetchAll(table, options) {
+  const pulled = await _pullSyncState(options && options.fresh ? { force: true } : undefined);
   return _withoutPendingDeletes(table, pulled.tables[table] || []);
 }
 

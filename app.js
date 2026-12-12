@@ -370,6 +370,8 @@ function _kjrSetAuthGate(active) {
 function _kjrHideOwnerData(clearDealer = true, ownerIdOverride) {
   _syncPullPromise = null;
   _syncPullLoaded = false;
+  _syncPullStartedAt = 0;
+  _kjrStartupPull = null;
   _serverTombstones = [];
   _versionsCache = null;
   if (typeof DB === 'object' && DB) {
@@ -885,13 +887,16 @@ async function _kjrCompleteOwnerSession(initialSession, generation, allowOffline
   session.user_id = userId;
   if (expectedGeneration !== _kjrAuthGeneration) throw new Error('owner_session_changed');
   if (!_kjrAdoptSessionInMemory(session, expectedGeneration)) throw new Error('owner_session_changed');
-  await _pullSyncState();
+  const startupPull = await _pullSyncState();
   if (expectedGeneration !== _kjrAuthGeneration || !_kjrAuthSession ||
       _kjrAuthSession.session_id !== session.session_id) throw new Error('owner_session_changed');
   if (!_kjrSaveSession(session, expectedGeneration)) throw new Error('storage');
   if (!_kjrWriteOwnerVerified(session, expectedGeneration)) throw new Error('storage');
   _kjrRecoverySession = null;
   _kjrAuthCallbackType = null;
+  // initDB runs straight after this and reuses this pull rather than sending
+  // a second one, unless another pull starts first (_kjrTakeStartupPull).
+  _kjrStartupPull = { pulled: startupPull, generation: expectedGeneration, sessionId: session.session_id };
   _kjrSetAuthGate(false);
   _kjrScheduleRefresh(expectedGeneration, session.session_id);
   return session;
@@ -3518,14 +3523,41 @@ async function flushPendingTrash() {
   return;
 }
 
+// A tombstone settles a delete locally only when it is evidence of the server
+// state AFTER the delete was asked for. It must come from a completed pull
+// whose request was sent at or after the intent was queued (a fresh delete
+// with no queued intent is never older than that pull), and no copy of the row
+// this tab holds may carry a newer revision than the tombstone, which would
+// mean a restore landed after it. Otherwise the Worker decides.
+function _tombstoneSettlesDelete(table, id) {
+  if (!_syncPullLoaded) return null;
+  const tombstone = _serverTombstones.find(item => item.table === table && item.id === id);
+  if (!tombstone || !Number.isSafeInteger(tombstone.row_version)) return null;
+  const current = _readDeleteState();
+  if (!current.valid) return null;
+  const intents = current.state.pending.filter(item => item && item.table === table && item.id === id);
+  if (!intents.length) return null;
+  // A legacy intent with no timestamp predates the v2 delete state, so any
+  // pull this session is newer than it.
+  const intentTs = Math.max(...intents.map(item => Number.isFinite(item.ts) ? item.ts : 0));
+  if (!(_syncPullStartedAt >= intentTs)) return null;
+  const key = _dbKey(table);
+  const localRow = Array.isArray(DB[key]) ? DB[key].find(row => row && row.id === id) : null;
+  const trashEntry = _pendingTrashForSource(table, id);
+  const versions = [localRow, trashEntry && trashEntry.data && trashEntry.data.item]
+    .map(row => row && row._serverVersion)
+    .filter(Number.isSafeInteger);
+  if (versions.some(version => version > tombstone.row_version)) return null;
+  return tombstone;
+}
+
 async function sbDelete(table, id, restoreToken) {
   if (isLocalhostPreview()) { return true; } // never write to prod from a local preview
   // Cached tombstones quick-paint the delete state before the authenticated
   // pull finishes, but they can be stale after a restore on another device.
-  // Only a tombstone from this session's completed pull is authoritative
-  // enough to settle a retry without asking the Worker again.
-  const knownTombstone = _syncPullLoaded &&
-    _serverTombstones.find(item => item.table === table && item.id === id);
+  // Only a tombstone that provably post-dates this delete intent may settle
+  // it without asking the Worker (_tombstoneSettlesDelete).
+  const knownTombstone = _tombstoneSettlesDelete(table, id);
   if (knownTombstone) {
     // A prior request may have reached the Worker even though this tab lost
     // its acknowledgement. Repeating a delete needs no Trash snapshot when
@@ -3655,6 +3687,13 @@ const SERVER_TOMBSTONES_KEY = '_kjrServerTombstonesV1';
 let _syncPullPromise = null;
 let _syncPullForcePromise = null;
 let _syncPullLoaded = false;
+// Date.now() when the request behind the last successful pull was sent. The
+// pulled snapshot reflects server state no earlier than this, so a tombstone
+// from it can settle only a delete intent queued at or before this time.
+let _syncPullStartedAt = 0;
+// One-shot handoff from the sign-in pull to initDB, so a signed-in load takes
+// at most one pull. Any later pull, or a change of owner, drops it.
+let _kjrStartupPull = null;
 let _serverTombstones = [];
 // Authenticated pulls provide the only cross-device evidence that a live row
 // has superseded an old local delete marker. The map is deliberately separate
@@ -3798,6 +3837,7 @@ async function _pullSyncStateAttempt() {
     const tombstonesBefore = JSON.stringify(_serverTombstones || []);
     const pendingTrashBefore = localStorage.getItem(PENDING_TRASH_KEY);
     const tombstoneStorageBefore = localStorage.getItem(SERVER_TOMBSTONES_KEY);
+    const requestStartedAt = Date.now();
     const r = await fetch(SYNC_PULL_URL, {
       method: 'POST', headers: { ...SB_HDR }, body: JSON.stringify({ client_protocol: SYNC_PROTOCOL }),
       signal: AbortSignal.timeout(20000)
@@ -3867,16 +3907,17 @@ async function _pullSyncStateAttempt() {
     const tombstones = _suppressPendingRestoreTombstones(pulledTombstones, tables.trash);
     _serverTombstones = tombstones;
     _syncPullLoaded = true;
+    _syncPullStartedAt = requestStartedAt;
     _syncDiagRecordSuccess('read');
     _persistServerTombstones(tombstones);
     return { tables, tombstones };
 }
 
-// Session snapshot, not a live read. Without { force: true } this returns the
-// first successful pull of this tab session (page load or sign-in), and later
-// confirmed saves do NOT refresh it. Anything that must see current server
-// state, including checking that a save landed, passes { force: true }.
-// Making the unforced call in-flight only is backlogged, see todo.md.
+// In-flight dedupe, not a session cache. Concurrent unforced callers share
+// one request, and once it settles (success or failure) the next call sends
+// a new pull, so reads after a confirmed save see the server's new state.
+// { force: true } additionally waits out any active pull first, so its
+// snapshot is never older than the moment it was asked for.
 async function _pullSyncState(options) {
   if (options && options.force) {
     // A Trash refresh must wait for an active snapshot rather than clearing
@@ -3884,14 +3925,11 @@ async function _pullSyncState(options) {
     // sequenced forced pull, so an older response cannot win the race.
     if (_syncPullForcePromise) return _syncPullForcePromise;
     const forcePromise = (async () => {
+      // An active pull clears its own promise when it settles, before any
+      // awaiting caller resumes. If another caller started a replacement
+      // meanwhile, wait for that one too before forcing.
       while (_syncPullPromise) {
-        const active = _syncPullPromise;
-        try { await active; } catch (_) {}
-        // A failed pull clears its own promise. If another caller started a
-        // replacement meanwhile, wait for that replacement before forcing.
-        if (_syncPullPromise !== active) continue;
-        _syncPullPromise = null;
-        _syncPullLoaded = false;
+        try { await _syncPullPromise; } catch (_) {}
       }
       let trashBefore = null;
       try {
@@ -3917,7 +3955,9 @@ async function _pullSyncState(options) {
     }
   }
   if (_syncPullPromise) return _syncPullPromise;
-  _syncPullPromise = (async () => {
+  // A newer pull supersedes the sign-in snapshot initDB would have reused.
+  _kjrStartupPull = null;
+  const pull = (async () => {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         return await _pullSyncStateAttempt();
@@ -3928,18 +3968,36 @@ async function _pullSyncState(options) {
     }
     throw new Error('sync_pull_stale');
   })();
-  try { return await _syncPullPromise; }
-  catch (error) {
-    _syncDiagRecordFailure('read', error);
+  _syncPullPromise = pull;
+  // Registered before any caller can await the pull, so this clean-up runs
+  // first: every caller, including a forced pull's wait loop, resumes with
+  // the slot already free. Success keeps _syncPullLoaded and the
+  // authoritative rows, which stay valid evidence until the next pull.
+  pull.then(() => {
+    if (_syncPullPromise === pull) _syncPullPromise = null;
+  }, error => {
+    if (_syncPullPromise !== pull) return;
     _syncPullPromise = null;
+    _syncDiagRecordFailure('read', error);
     _syncPullLoaded = false;
     _authoritativeServerRows = new Map();
-    throw error;
-  }
+  });
+  return pull;
 }
 
-// Default reads the tab's session snapshot (see _pullSyncState). Pass
-// { fresh: true } for a forced pull that reflects saves made since page load.
+// Reuse the sign-in pull for the first load when it is still the latest pull
+// for this exact owner session, else null. Consumed once.
+function _kjrTakeStartupPull() {
+  const handoff = _kjrStartupPull;
+  _kjrStartupPull = null;
+  if (!handoff || !_syncPullLoaded || _syncPullPromise || _syncPullForcePromise) return null;
+  if (handoff.generation !== _kjrAuthGeneration || !_kjrAuthSession ||
+      _kjrAuthSession.session_id !== handoff.sessionId) return null;
+  return handoff.pulled;
+}
+
+// Each call reads a pull that settles after the call, shared with any pull
+// already in flight. { fresh: true } forces a pull that starts after the call.
 async function sbFetchAll(table, options) {
   const pulled = await _pullSyncState(options && options.fresh ? { force: true } : undefined);
   return _withoutPendingDeletes(table, pulled.tables[table] || []);
@@ -6531,9 +6589,22 @@ async function initDB() {
 
   setSyncStatus('saving');
   try {
-    const [sbSingles, sbSlabs, sbSales] = await Promise.all([
-      sbFetchAll('singles'), sbFetchAll('slabs'), sbFetchAll('sales')
-    ]);
+    // One authenticated pull feeds all seven tables, so every table comes from
+    // the same server snapshot and a load sends at most one pull. A sign-in
+    // pull taken moments earlier is reused rather than repeated. initDB reset
+    // Trash and tombstones from local storage above, so restore the pulled
+    // copies exactly as a fresh pull here would have set them.
+    let pulled = _kjrTakeStartupPull();
+    if (pulled) {
+      DB.trash = pulled.tables.trash.slice();
+      _serverTombstones = pulled.tombstones.slice();
+    } else {
+      pulled = await _pullSyncState();
+    }
+    const pulledRows = table => _withoutPendingDeletes(table, pulled.tables[table] || []);
+    const sbSingles = pulledRows('singles');
+    const sbSlabs = pulledRows('slabs');
+    const sbSales = pulledRows('sales');
     // The authenticated pull supplies server Trash snapshots first. Pending
     // CAS deletes can then retry atomically without reconstructing lost data.
     await flushPendingDeletes().catch(() => undefined);
@@ -6589,12 +6660,12 @@ async function initDB() {
     // mergeTable used to be a block-local const, silently downgrading these
     // four tables to a simplified fallback with no conflict detection).
     try {
-      const [sbEtbs, sbBb, sbBp, sbEbay] = await Promise.all([
-        sbFetchAll('etbs').catch(()=>[]),
-        sbFetchAll('booster_boxes').catch(()=>[]),
-        sbFetchAll('booster_packs').catch(()=>[]),
-        sbFetchAll('ebay_purchases').catch(()=>[])
-      ]);
+      // Same snapshot as the primary tables, filtered after the pending-delete
+      // flush above, so a delete settled there is not merged back in.
+      const sbEtbs = pulledRows('etbs');
+      const sbBb = pulledRows('booster_boxes');
+      const sbBp = pulledRows('booster_packs');
+      const sbEbay = pulledRows('ebay_purchases');
       DB.etbs          = mergeTable(sbEtbs, DB.etbs || [], _dirty.etbs, 'etbs');
       DB.boosterBoxes  = mergeTable(sbBb,   DB.boosterBoxes || [], _dirty.boosterBoxes, 'boosterBoxes');
       DB.boosterPacks  = mergeTable(sbBp,   DB.boosterPacks || [], _dirty.boosterPacks, 'boosterPacks');

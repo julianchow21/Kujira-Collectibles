@@ -57,7 +57,7 @@ test('pagination: failed atomic sync pull rejects instead of returning a partial
   assert.deepStrictEqual(grab('DB').DB.singles.map(row => ({ ...row })), before);
 });
 
-test('pagination: sbFetchAll default is the session snapshot, { fresh: true } re-pulls', async () => {
+test('pagination: sbFetchAll default re-pulls once the last pull settled, { fresh: true } forces one', async () => {
   const { ctx, fetchMock } = await loadApp();
   const pullWith = name => () => syncPullResponse({ singles: [{
     id: 'row_0', data: { name }, row_version: name === 'Old' ? 1 : 2,
@@ -67,13 +67,11 @@ test('pagination: sbFetchAll default is the session snapshot, { fresh: true } re
   await ctx.sbFetchAll('singles', { fresh: true });
   fetchMock.route('/sync/v2/pull', pullWith('New'));
   fetchMock.calls.length = 0;
-  const cached = await ctx.sbFetchAll('singles');
-  assert.strictEqual(cached[0].name, 'Old', 'the default read keeps the tab session snapshot');
-  assert.strictEqual(fetchMock.calls.filter(call => call.url.includes('/sync/v2/pull')).length, 0);
+  const next = await ctx.sbFetchAll('singles');
+  assert.strictEqual(next[0].name, 'New', 'the default read is no longer a tab session snapshot');
+  assert.strictEqual(next[0]._serverVersion, 2);
+  assert.strictEqual(fetchMock.calls.filter(call => call.url.includes('/sync/v2/pull')).length, 1);
   const fresh = await ctx.sbFetchAll('singles', { fresh: true });
   assert.strictEqual(fresh[0].name, 'New');
-  assert.strictEqual(fresh[0]._serverVersion, 2);
-  assert.strictEqual(fetchMock.calls.filter(call => call.url.includes('/sync/v2/pull')).length, 1);
-  const after = await ctx.sbFetchAll('singles');
-  assert.strictEqual(after[0].name, 'New', 'a forced pull replaces the session snapshot');
+  assert.strictEqual(fetchMock.calls.filter(call => call.url.includes('/sync/v2/pull')).length, 2);
 });

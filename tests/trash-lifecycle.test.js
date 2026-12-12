@@ -770,6 +770,7 @@ test('trash-lifecycle: a pending delete settles without a Trash snapshot when th
   setDeleteStateV2(localStorage, [{ table: 'singles', id, ts: 77, restoreToken: '' }]);
   ctx._serverTombstones = [{ table: 'singles', id, row_version: 9, deleted_at: '2026-09-04T00:00:00.000Z' }];
   ctx._syncPullLoaded = true;
+  ctx._syncPullStartedAt = Date.now(); // the pull was sent after the delete was queued
   fetchMock.calls.length = 0;
 
   assert.strictEqual(await ctx.sbDelete('singles', id), true);
@@ -789,6 +790,7 @@ test('trash-lifecycle: an already-tombstoned pending delete keeps its retry stat
   setDeleteStateV2(localStorage, [{ table: 'singles', id, ts: 88, restoreToken: '' }]);
   ctx._serverTombstones = [{ table: 'singles', id, row_version: 10, deleted_at: '2026-09-04T00:00:00.000Z' }];
   ctx._syncPullLoaded = true;
+  ctx._syncPullStartedAt = Date.now(); // the pull was sent after the delete was queued
   const beforeCache = localStorage.getItem('pokeinventory_v3');
   const realSetItem = localStorage.setItem.bind(localStorage);
   localStorage.setItem = (key, value) => {
@@ -822,6 +824,7 @@ test('trash-lifecycle: restore queued immediately after an already-tombstoned de
   const tombstone = { table: 'singles', id, row_version: 3, deleted_at: entry.data.deletedAt };
   ctx._serverTombstones = [tombstone];
   ctx._syncPullLoaded = true;
+  ctx._syncPullStartedAt = Date.now(); // the pull was sent after the delete was queued
   const cache = JSON.parse(localStorage.getItem('pokeinventory_v3'));
   cache.singles = cache.singles.filter(row => row.id !== id);
   localStorage.setItem('pokeinventory_v3', JSON.stringify(cache));

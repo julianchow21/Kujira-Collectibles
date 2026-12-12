@@ -187,9 +187,11 @@ test('normalize-record: migration v4 canonicalises legacy short-form condition i
     href: 'http://localhost:3800/', origin: 'http://localhost:3800',
     pathname: '/', search: '',
   };
-  // The owner-authenticated v2 pull is one atomic snapshot. The harness
-  // installs its deterministic session immediately after script evaluation,
-  // so this migration test explicitly reruns initDB once that session exists.
+  // The owner-authenticated v2 pull is one atomic snapshot. This test loads
+  // signed out, so the eval-time initDB cannot pull, then installs the
+  // deterministic session and runs the first real load explicitly. Since v4.3
+  // every initDB takes its own pull, so letting the eval-time load succeed
+  // would make the explicit rerun a second load, not the first.
   const fetchStub = async (url) => {
     const u = String(url);
     if (u.includes('/sync/v2/pull')) {
@@ -204,6 +206,7 @@ test('normalize-record: migration v4 canonicalises legacy short-form condition i
   }];
 
   const first = await loadApp({
+    authenticated: false,
     location: LOCALHOST_LOCATION,
     fetch: fetchStub,
     seed: { singles: [{ id: 's1', name: 'Test Card', condition: 'NM', qty: 1, status: 'Available' }] },
@@ -213,6 +216,7 @@ test('normalize-record: migration v4 canonicalises legacy short-form condition i
       _kjrLocalTrash: JSON.stringify(trashSnapshot),
     },
   });
+  first.ctx._kjrSaveSession({ access_token: 'test-owner-token', refresh_token: 'test-refresh-token', expires_at: 4102444800 });
   await first.ctx.initDB();
   const { DB: db1 } = first.grab('DB');
   const { _dirty: dirty1 } = first.grab('_dirty');

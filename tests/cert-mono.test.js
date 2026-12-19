@@ -41,10 +41,10 @@ test('cert mono: a slab tile draws a slab in its stage and the cert on the line 
   const { ctx } = await loadApp({ seed: makeSeed({ slabs: [slab({ id: 's1', certNo: 'PSA-98765432109876543210' })] }) });
   const tile = ctx.kjrTileHtml(ctx.DB.slabs[0], 'slabs', false);
   assert.match(tile, /^<button type="button" class="kjr-tile"/);
-  assert.match(tile, /<span class="kjr-tile-stage"><span class="kjr-slab" aria-hidden="true">/, 'the hook the mono rule rests on');
+  assert.match(tile, /<span class="kjr-tile-stage"><span class="kjr-slab kjr-slab-psa" aria-hidden="true">/, 'the hook the mono rule rests on (v4.4: the case also names its grader)');
   assert.match(tile, /<span class="kjr-tile-set">PSA 10 · PSA-98765432109876543210<\/span>/);
   const single = ctx.kjrTileHtml(makeSeed().singles[0], 'singles', false);
-  assert.doesNotMatch(single, /class="kjr-slab"/, 'a single keeps the page face on its set line');
+  assert.doesNotMatch(single, /class="kjr-slab[ "]/, 'a single keeps the page face on its set line');
 });
 
 test('listing description: the editable description box is in the page face, the JSON handoff boxes keep the mono face', () => {

@@ -120,7 +120,19 @@ test('light contrast: the light --text3 and --amber are the Step 1 values again,
   const lvlLine = darkText.match(/\n[ \t]*--lvl-error:[^\n]*/);
   assert.ok(lvlLine, 'the level tokens are one line of the dark block');
   assert.deepEqual(tokensOf(lvlLine[0]), { '--lvl-error': 'var(--red)', '--lvl-fatal': '#ff4444', '--lvl-warning': '#f59e0b', '--lvl-info': 'var(--accent)', '--lvl-debug': 'var(--text3)' });
-  const fp = crypto.createHash('sha256').update(darkText.replace(lvlLine[0], '').replace(/\s+/g, '')).digest('hex');
+  // v4.4 made a second one: the drawn slab frame tokens (the TAG and PSA cases and labels), four lines after the --slab-case-* line. They are held out of the
+  // fingerprint the same way and pinned on their own, so the fingerprint is still the v3.76 one. The labels, holder, paper and ink are physical objects, so they are
+  // dark-block values the light block never overrides, and only the acrylic ring's glints (--slab-glass-*) have a light value
+  const slabLines = darkText.match(/\n[ \t]*--slab-glass-edge:[^\n]*\n[ \t]*--slab-holder-top:[^\n]*\n[ \t]*--slab-paper:[^\n]*\n[ \t]*--font-slab:[^\n]*/);
+  assert.ok(slabLines, 'the slab frame tokens are four lines of the dark block');
+  assert.deepEqual(tokensOf(slabLines[0]), {
+    '--slab-glass-edge': 'rgba(255,255,255,0.4)', '--slab-glass-a': 'rgba(255,255,255,0.22)', '--slab-glass-b': 'rgba(255,255,255,0.07)', '--slab-glass-hi': 'rgba(255,255,255,0.5)', '--slab-glass-lo': 'rgba(0,0,0,0.5)',
+    '--slab-holder-top': '#4B4B53', '--slab-holder-bot': '#2A2A30', '--slab-mat': '#0D0D11', '--slab-tag-black': '#060608',
+    '--slab-paper': '#FBFBF8', '--slab-ink': '#17171C', '--slab-psa-blue': '#1D3C93', '--slab-plate-top': '#EDEDF0', '--slab-plate-bot': '#B4B5BE',
+    '--font-slab': "'Arial Narrow','Roboto Condensed','Liberation Sans Narrow',var(--font-sans)",
+  });
+  assert.deepEqual(Object.keys(tokensOf(lightText)).filter((k) => /^--slab-(glass|holder|mat|tag|paper|ink|psa|plate)|^--font-slab/.test(k)).sort(), ['--slab-glass-a', '--slab-glass-b', '--slab-glass-edge', '--slab-glass-hi', '--slab-glass-lo'], 'light overrides the glints only');
+  const fp = crypto.createHash('sha256').update(darkText.replace(lvlLine[0], '').replace(slabLines[0], '').replace(/\s+/g, '')).digest('hex');
   assert.equal(fp, '640fc536c5cde09dd57a69264631a3b80b415e2990ac139ca30a0b37086aee8b', 'the dark :root block is unchanged');
   for (const [k, v] of Object.entries({ '--text2': '#B4B4BE', '--text3': '#8C8C97', '--red': '#FB7185', '--red2': '#E5485F', '--amber': '#F5C25B', '--bg3': '#1B1B21', '--bg4': '#24242B' })) assert.equal(dark[k], v, 'dark ' + k);
   // the light additions: the two level overrides and the one new colour, the deeper amber for the hovered Sentry row

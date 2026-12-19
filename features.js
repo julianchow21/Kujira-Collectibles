@@ -2672,6 +2672,14 @@ async function kjrConfirmCompletion(){
     // their tables. Cosmetic: the row itself is already saved above, this only
     // affects sort position on the next render.
     newIds.forEach(({table, id}) => { try { _pinRecentlyAdded(table, id); } catch(e) { console.warn('[pin] _pinRecentlyAdded failed for ' + table + '/' + id + ':', e); } });
+    // The new singles and slabs get their card art looked up in the background (v4.4): the rows are in DB and saved by now. Cosmetic, it
+    // can never fail the completion.
+    try {
+      ['singles', 'slabs'].forEach(t => {
+        const ids = newIds.filter(n => n.table === t).map(n => n.id);
+        if (ids.length && typeof kjrArtBackfillRows === 'function') kjrArtBackfillRows(t, ids);
+      });
+    } catch(e) { /* art is cosmetic, never into the completion */ }
     // Refresh every affected tab
     renderEbayPurchases();
     if (typeof renderSingles === 'function')        renderSingles();
@@ -3560,6 +3568,13 @@ async function exportXlsx() {
 // other than 404 (5xx, 429, 403) is "could not tell": cooled down for a minute in this session (kjrImgUnanswered, kjrImgCoolDown),
 // asked again next session, never written to the map. The 7-day misses are a 404, an empty or ambiguous candidate list, and a card
 // page with no usable image.
+// v4.4: lookups no longer wait for a row to scroll into view. An English single with a card number and no id gets the same art-only lookup
+// a Japanese one has had since v3.80 (a sealed promo with a number, "Eevee 173 (Sealed)", is a card like any other), and a bulk lot
+// ("Energy cards holo (11)") never does (kjrIsLotRow). kjrArtBackfill, started from kjrStartOwnerApp about 12 seconds after load, queues
+// every Singles and Slabs row that still needs a lookup with no element, and kjrArtBackfillRows queues the rows a save, a Smart Add, an
+// import or an eBay completion has just added, ahead of that backlog. A background job runs at most 2 at once and 400ms after any other
+// start, and only while nothing else is writing rows (a price pass, a bulk refresh, its question, a hand lookup), the tab is visible and the
+// sync pull has landed. A job a visible row has attached itself to is picked before any background one, at the viewport's own 6 and 50ms.
 var KJR_IMG_KEY = 'kjr_card_images';
 var KJR_SLAB_LINK_KEY = 'kjr_slab_card_ids';
 var KJR_IMG_HOST = 'https://assets.tcgdex.net/';
@@ -3567,6 +3582,11 @@ var KJR_IMG_MISS_DAYS = 7;
 var KJR_IMG_MAX_ENTRIES = 4000;
 var KJR_IMG_CONCURRENCY = 6;
 var KJR_IMG_GAP_MS = 50;
+var KJR_IMG_BG_CONCURRENCY = 2; // v4.4: background (backfill) lookups at once, on top of the viewport's own 6
+var KJR_IMG_BG_GAP_MS = 400;    // and the least time between the start of any lookup and the start of a background one
+var KJR_ART_RETRY_MS = 5000;    // a backfill that stood down looks again after this long, doubling each time up to KJR_ART_RETRY_MAX_MS
+var KJR_ART_RETRY_MAX_MS = 60000;
+var KJR_ART_PASSES = 2;         // after its first pass the backfill goes over what a failed lookup left behind at most this many times a session
 var KJR_IMG_COOL_MS = 60000;   // a failed lookup is not retried for a minute (this session only)
 var KJR_IMG_PAUSE_MS = 30000;  // three failures in a row pause the whole queue for 30 seconds
 var KJR_IMG_SAVE_MS = 500;     // the image map is written once learning settles for this long, and at once when the page hides
@@ -3585,7 +3605,8 @@ var _kjrImgSeenN = 0;
 var _kjrImgCool = Object.create(null);   // session only: job key -> do not retry before this time
 var _kjrImgIO = Object.create(null);     // table -> IntersectionObserver
 var _kjrImgAheadIO = Object.create(null); // table -> IntersectionObserver that wakes lazy pictures early
-var _kjrImgQ = { jobs: [], byKey: Object.create(null), active: 0, lastStart: 0, timer: 0, pauseUntil: 0, fails: 0 };
+var _kjrImgQ = { jobs: [], byKey: Object.create(null), active: 0, activeBg: 0, lastStart: 0, timer: 0, timerAt: 0, pauseUntil: 0, fails: 0 };
+var _kjrArtBf = { started: false, pulled: false, timer: 0, tries: 0, passes: 0 }; // the backfill: begun, the sync pull seen landed, its retry timer, how often it stood down in a row, passes after the first
 
 function kjrOnline() { return typeof navigator === 'undefined' || navigator.onLine !== false; }
 function kjrImgToday() { return new Date().toISOString().slice(0, 10); }
@@ -3646,7 +3667,10 @@ function kjrImgMapMerge(raw) {
   var mine = _kjrImgMem || {};
   Object.keys(mine).forEach(function (k) {
     if (k === '__proto__') return;
-    if (kjrCleanImageBase(theirs[k]) && !kjrCleanImageBase(mine[k])) return;
+    var tb = kjrImgEntryBase(theirs[k]);
+    if (tb && !kjrImgEntryBase(mine[k])) return;
+    // the same picture, and theirs also learned its set while ours has only the base: keep theirs
+    if (tb && tb === kjrImgEntryBase(mine[k]) && typeof theirs[k] === 'object' && typeof mine[k] !== 'object') return;
     theirs[k] = mine[k];
   });
   _kjrImgMem = theirs;
@@ -3658,7 +3682,7 @@ function kjrImgRoom(m, key) {
   var dropped = 0;
   keys.forEach(function (k) {
     var v = m[k];
-    if (v && typeof v === 'object' && !kjrImgMissFresh(v.miss)) { delete m[k]; dropped++; }
+    if (v && typeof v === 'object' && !kjrImgEntryBase(v) && !kjrImgMissFresh(v.miss)) { delete m[k]; dropped++; }
   });
   return keys.length - dropped < KJR_IMG_MAX_ENTRIES;
 }
@@ -3669,12 +3693,55 @@ function kjrCleanImageBase(v) {
   if (s.length > 200) return '';
   return /^https:\/\/assets\.tcgdex\.net\/[A-Za-z0-9._\/-]+$/.test(s) ? s : '';
 }
+// An entry of the map holds a picture in one of two shapes (v4.4): the plain base string every entry was until then, and still is for a card
+// whose set was not learned with it, or { b: base, s: set name, y: release year } with s and y each optional. kjrImgEntryBase reads either
+// one, and '' for anything else (a miss, a tampered value, a number).
+function kjrImgEntryBase(v) {
+  if (v && typeof v === 'object') return kjrCleanImageBase(v.b);
+  return kjrCleanImageBase(v);
+}
+// A set name as it is kept and printed: one line, control characters gone, at most 80 characters. '' for anything that is not text.
+function kjrCleanSetName(v) {
+  if (typeof v !== 'string') return '';
+  var s = v.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
+  return s.length > 80 ? s.slice(0, 80).trim() : s;
+}
+// A release year: a whole number from 1996 (the first Pokemon set) to next year, else 0. Text of four digits counts.
+function kjrCleanYear(v) {
+  var n = typeof v === 'number' ? v : (typeof v === 'string' && /^\d{4}$/.test(v.trim()) ? parseInt(v, 10) : NaN);
+  return n === Math.floor(n) && n >= 1996 && n <= new Date().getFullYear() + 1 ? n : 0;
+}
+// What a TCGdex card object says about its set: { s, y } (either may be '' or 0), null when it says neither. The card endpoint carries
+// set.name and, checked live 14/12/2026, no release date, so the year is read only where one is present (set.releaseDate or releaseDate,
+// "YYYY-MM-DD") and most entries learn a set name alone. Nothing is guessed from the set id.
+function kjrCardMetaFrom(card) {
+  if (!card || typeof card !== 'object') return null;
+  var set = card.set && typeof card.set === 'object' ? card.set : null;
+  var s = kjrCleanSetName(set && set.name);
+  var rd = set && typeof set.releaseDate === 'string' ? set.releaseDate : (typeof card.releaseDate === 'string' ? card.releaseDate : '');
+  var y = kjrCleanYear(/^\d{4}(-|$)/.test(rd) ? rd.slice(0, 4) : '');
+  return s || y ? { s: s, y: y } : null;
+}
 function kjrCardImageBase(tcgdexId, lang) {
   var key = kjrCardImageKey(tcgdexId, lang);
   if (!key) return '';
   var m = kjrImgMapLoad();
   if (!Object.prototype.hasOwnProperty.call(m, key)) return '';
-  return kjrCleanImageBase(m[key]);
+  return kjrImgEntryBase(m[key]);
+}
+// What the map learned about the set of the card under a map key (kjrCardImageKey, the key a 'hit' state carries): { set, year } with
+// either '' when unknown, or null when it learned neither, the entry is a plain base or a miss, or there is none. Local only, never a data row.
+function kjrCardMetaByKey(key) {
+  var m = kjrImgMapLoad();
+  if (!key || !Object.prototype.hasOwnProperty.call(m, key)) return null;
+  var v = m[key];
+  if (!v || typeof v !== 'object' || !kjrCleanImageBase(v.b)) return null;
+  var s = kjrCleanSetName(v.s), y = kjrCleanYear(v.y);
+  return s || y ? { set: s, year: y ? String(y) : '' } : null;
+}
+function kjrCardMeta(tcgdexId, lang) {
+  var key = kjrCardImageKey(tcgdexId, lang);
+  return key ? kjrCardMetaByKey(key) : null;
 }
 function kjrCardImageMissed(tcgdexId, lang) {
   var key = kjrCardImageKey(tcgdexId, lang);
@@ -3685,15 +3752,31 @@ function kjrCardImageMissed(tcgdexId, lang) {
   return !!(v && typeof v === 'object' && kjrImgMissFresh(v.miss));
 }
 function kjrCardImageUrl(base, size) { return base + '/' + (size === 'high' ? 'high' : 'low') + '.webp'; }
-function kjrRememberCardImage(tcgdexId, imageBase, lang) {
+// card (optional, v4.4): the TCGdex card object the base came from, the same response the queue and the price lane already fetched. When it
+// names its set (kjrCardMetaFrom) the entry is kept as { b, s, y } so a slab label can print the set, otherwise it stays the plain base string
+// exactly as before. A later call that brings no set never drops what an earlier one learned for the same picture, and one that brings a
+// set fills in what the entry lacked.
+function kjrRememberCardImage(tcgdexId, imageBase, lang, card) {
   try {
     var key = kjrCardImageKey(tcgdexId, lang);
     var base = kjrCleanImageBase(imageBase);
     if (!key || !base) return false;
     var m = kjrImgMapLoad();
-    if (m[key] === base) return true;
+    var own = Object.prototype.hasOwnProperty.call(m, key) ? m[key] : undefined;
+    var meta = kjrCardMetaFrom(card);
+    var next = base;
+    if (own && typeof own === 'object' && kjrImgEntryBase(own) === base) {
+      // the same picture, kept with its set: merge what is new into it
+      var s = (meta && meta.s) || kjrCleanSetName(own.s), y = (meta && meta.y) || kjrCleanYear(own.y);
+      if (s || y) { next = { b: base }; if (s) next.s = s; if (y) next.y = y; }
+    } else if (meta) {
+      next = { b: base };
+      if (meta.s) next.s = meta.s;
+      if (meta.y) next.y = meta.y;
+    }
+    if (typeof next === 'string' ? own === next : (own && typeof own === 'object' && own.b === next.b && own.s === next.s && own.y === next.y)) return true;
     if (!kjrImgRoom(m, key)) return false;
-    m[key] = base;
+    m[key] = next;
     kjrImgMapSave();
     kjrApplyArt([key]); // draw it on any placeholder already on the page
     return true;
@@ -3704,7 +3787,7 @@ function kjrRememberCardImageMiss(tcgdexId, lang) {
     var key = kjrCardImageKey(tcgdexId, lang);
     if (!key) return false;
     var m = kjrImgMapLoad();
-    if (kjrCleanImageBase(m[key])) return false; // never replace a known image with a miss
+    if (kjrImgEntryBase(m[key])) return false; // never replace a known image with a miss
     if (!kjrImgRoom(m, key)) return false;
     m[key] = { miss: kjrImgToday() };
     kjrImgMapSave();
@@ -3808,12 +3891,50 @@ function kjrAdoptSingleId(row, id, cardName) {
   saveData();
 }
 
-// ── What does this row show? 'hit' (a base is known), 'need' (a lookup may find one) or 'none'.
+// A bulk lot is no card: "Energy cards holo (11)", "Eevee set (10 cards)", "Random 25th anniversary stuff from 1 collectibles (55 cards)".
+// The count in the name reads like a card number to _tcgdexNumber, so without this a lot would be sent off to be matched. Two shapes say
+// lot: a count of cards ("(55 cards)", "50 cards", "(1 card)") and a name that ends in a bare bracketed count ("(11)"). A card number
+// followed by a bracketed aside ("Eevee 173 (Sealed)", "Cleffa 20 (25th Anniversary)", "Mew ex 53 (Sealed)") is no lot. A pure read of
+// the name, so it holds for any table, but only the singles branch of kjrArtState asks it: a slab is one graded card and is left alone.
+function kjrIsLotRow(item) {
+  var name = String(item && item.name != null ? item.name : '').trim();
+  if (!name) return false;
+  return /\(\s*\d+\s*cards?\s*\)/i.test(name) || /\b\d+\s*cards\b/i.test(name) || /\(\s*\d+\s*\)\s*$/.test(name);
+}
+// An English row: its language says EN or says nothing, the price lane's own test (_queueLaneFor). _kjrTcgdexLang folds every language
+// TCGdex has no catalogue for (Indonesian, Korean...) into 'en', so the lane is told apart on the row's own tag, and those rows stay
+// placeholders as they always were.
+function kjrArtEnglishRow(item) {
+  var l = String(item && item.language != null ? item.language : '').trim().toUpperCase();
+  return l === '' || l === 'EN';
+}
+// The language tag (v4.4). A row whose language TCGdex has no catalogue for (Chinese, Indonesian, Korean...) can never get art, so its whale
+// carries the language code under it and says why in words. Covered, and so left with the plain whale: blank, EN (kjrArtEnglishRow) and JP,
+// with JA read as Japanese too. Anything else is tagged: capitals, letters and digits only, at most 4 characters, so a free-text language
+// cannot overflow a thumbnail. '' when there is nothing to tag. Only a row with no id of its own is tagged (kjrArtState): a typed id that
+// has no picture is missing one for another reason.
+var KJR_ART_LANG_NAMES = { CN: 'Chinese', ID: 'Indonesian' };
+function kjrArtLangTag(item) {
+  var l = String(item && item.language != null ? item.language : '').trim().toUpperCase();
+  if (!l || l === 'EN' || l === 'JP' || l === 'JA') return '';
+  return l.replace(/[^A-Z0-9]/g, '').slice(0, 4);
+}
+// The words of a slot with no picture: a failed picture says so whatever the language, a tagged row says its language is not covered, the rest
+// is "No image yet".
+function kjrArtNoneLabel(why, tag) {
+  if (why === 'fail') return KJR_ART_FAIL;
+  if (tag) return 'No image, ' + (KJR_ART_LANG_NAMES[tag] || tag) + ' cards are not covered';
+  return KJR_ART_NONE;
+}
+
+// ── What does this row show? 'hit' (a base is known), 'need' (a lookup may find one) or 'none'. A 'none' for a row with no id of its own and a
+// language that is not covered also carries langTag (kjrArtLangTag).
 function kjrArtState(item, table) {
   var none = { state: 'none' };
   if (!item) return none;
   var lang = _kjrTcgdexLang(item.language);
   var id = _kjrTypedId(item);
+  if (!id) { var tag = kjrArtLangTag(item); if (tag) none = { state: 'none', langTag: tag }; }
   // Only a name with a card number can resolve (the same test the price lane uses).
   var resolvable = function () {
     return typeof _baseCardName === 'function' && typeof _tcgdexNumber === 'function' && !!(_baseCardName(item.name) && _tcgdexNumber(item.name));
@@ -3825,11 +3946,13 @@ function kjrArtState(item, table) {
     else if (link.state === 'miss') { return none; }
     else { return resolvable() ? { state: 'need', key: 'slab:' + item.id, slab: String(item.id), lang: lang } : none; }
   }
-  // Raw Japanese singles with no id: an art-only lookup, never a price one. English singles keep their path (the price lane
-  // gives them an id), Chinese and the rest stay placeholders, a sealed product has no card number to resolve.
-  if (!id && table === 'singles' && lang === 'ja' && item.id != null && item.type !== 'sealed') {
+  // Raw singles with no id, Japanese (v3.80) or English (v4.4): an art-only lookup, never a price one. An English single used to wait for the
+  // price lane to give it an id, and an English single that already has one keeps that path (the id below). Chinese and the rest stay
+  // placeholders. A sealed promo that carries a card number ("Eevee 173 (Sealed)") is a card like any other, a bulk lot is not (kjrIsLotRow).
+  if (!id && table === 'singles' && (lang === 'ja' || (lang === 'en' && kjrArtEnglishRow(item))) && item.id != null) {
     if (kjrSingleDealerOwned(item)) return none; // Dealer Desk owns the writes to its rows, a background id would change one
     if (kjrIsCustomCard(item)) return none; // a custom card has no match by design: no lookup, and no guessed id written onto it (one with an id of its own never gets here, it keeps its art)
+    if (kjrIsLotRow(item)) return none; // a lot of cards is no card, its count only looks like a card number
     if (kjrSingleMissFresh(item)) return none;
     return resolvable() ? { state: 'need', key: 'single:' + item.id, single: String(item.id), lang: lang } : none;
   }
@@ -3840,8 +3963,14 @@ function kjrArtState(item, table) {
   if (kjrCardImageMissed(id, lang)) return none;
   return { state: 'need', key: key, tcg: id, lang: lang };
 }
-// A state without a picture, as a slot reads it: its name, and why (only a picture that failed to load carries one).
-function kjrStateOf(st) { return st.why ? { state: st.state, why: st.why } : { state: st.state }; }
+// A state without a picture, as a slot reads it: its name, why (only a picture that failed to load carries one) and the language tag
+// (only a row whose language is not covered carries one).
+function kjrStateOf(st) {
+  var o = { state: st.state };
+  if (st.why) o.why = st.why;
+  if (st.langTag) o.langTag = st.langTag;
+  return o;
+}
 // The same question for a placeholder already on the page, from its data attributes alone.
 function kjrSlotState(el) {
   var tcg = el.getAttribute('data-tcg') || '';
@@ -3849,8 +3978,8 @@ function kjrSlotState(el) {
   var sid = el.getAttribute('data-slab') || '';
   var single = el.getAttribute('data-single') || '';
   if (!tcg && single) {
-    // A single placeholder with no id yet (a Japanese row, v3.80) asks the row as it is now: the id a lookup wrote onto it, or
-    // a fresh miss, or still nothing. A row gone meanwhile stays blank.
+    // A single placeholder with no id yet (a Japanese row since v3.80, an English one since v4.4) asks the row as it is now: the id a
+    // lookup wrote onto it, or a fresh miss, or still nothing. A row gone meanwhile stays blank.
     var srow = kjrSingleRow(single);
     if (!srow) return { state: 'none' };
     var sst = kjrArtState(srow, 'singles');
@@ -3899,8 +4028,12 @@ function kjrArtSlot(st, sz, cls) {
       (st.tcg ? ' data-tcg="' + kjrEscape(st.tcg) + '"' : '') + (st.slab ? ' data-slab="' + kjrEscape(st.slab) + '"' : '') +
       (st.single ? ' data-single="' + kjrEscape(st.single) + '"' : '') + '></span>';
   }
-  var label = st.why === 'fail' ? KJR_ART_FAIL : KJR_ART_NONE; // a picture that failed to load this session says so, the same on a redraw
-  return '<span class="' + c + ' kjr-art-ph kjr-art-none" data-sz="' + sz + '" role="img" aria-label="' + label + '" title="' + label + '"></span>';
+  // A picture that failed to load this session says so, the same on a redraw. A row whose language is not covered carries its code (v4.4): the
+  // stylesheet draws it under the whale from data-tag, and the name says why in words.
+  var tag = st.why === 'fail' ? '' : kjrEscape(st.langTag || '');
+  var label = kjrArtNoneLabel(st.why, tag);
+  return '<span class="' + c + ' kjr-art-ph kjr-art-none' + (tag ? ' kjr-art-lang' : '') + '" data-sz="' + sz + '"' + (tag ? ' data-tag="' + tag + '"' : '') +
+    ' role="img" aria-label="' + label + '" title="' + label + '"></span>';
 }
 
 // ── The three looks of an art slot. Classes plus aria, so a glance at the page says which one a slot is in:
@@ -3909,21 +4042,27 @@ function kjrArtSlot(st, sz, cls) {
 //   none     kjr-art-none + role=img with a name: no id, a fresh miss, a lookup that could not answer, a picture that failed. The whale
 //   loaded   neither: the picture shows, fading in as the loading class comes off
 // kjr-art-ph keeps its old meaning, nothing is drawn here. why 'fail' words the name as a failure instead of "no image yet".
-function kjrArtSet(el, state, why) {
+// tag (none only, v4.4): the language code of a row whose language is not covered. It adds kjr-art-lang and data-tag, which the stylesheet
+// draws under the whale, and words the name as "not covered". A failed picture never carries one, and every other look takes it off.
+function kjrArtSet(el, state, why, tag) {
   if (!el || !el.classList) return;
   try {
     var cl = el.classList;
     if (state === 'loading') {
-      cl.remove('kjr-art-none'); cl.add('kjr-art-loading');
+      cl.remove('kjr-art-none'); cl.remove('kjr-art-lang'); cl.add('kjr-art-loading');
+      el.removeAttribute('data-tag');
       el.setAttribute('aria-busy', 'true');
       el.removeAttribute('role'); el.removeAttribute('aria-label'); el.removeAttribute('title');
     } else if (state === 'none') {
-      var label = why === 'fail' ? KJR_ART_FAIL : KJR_ART_NONE;
+      var code = why === 'fail' ? '' : String(tag || '');
+      var label = kjrArtNoneLabel(why, code);
       cl.remove('kjr-art-loading'); cl.add('kjr-art-ph'); cl.add('kjr-art-none');
+      if (code) { cl.add('kjr-art-lang'); el.setAttribute('data-tag', code); } else { cl.remove('kjr-art-lang'); el.removeAttribute('data-tag'); }
       el.removeAttribute('aria-busy');
       el.setAttribute('role', 'img'); el.setAttribute('aria-label', label); el.setAttribute('title', label);
     } else {
-      cl.remove('kjr-art-loading'); cl.remove('kjr-art-none');
+      cl.remove('kjr-art-loading'); cl.remove('kjr-art-none'); cl.remove('kjr-art-lang');
+      el.removeAttribute('data-tag');
       el.removeAttribute('aria-busy'); el.removeAttribute('role'); el.removeAttribute('aria-label'); el.removeAttribute('title');
     }
   } catch (e) { /* a look is cosmetic, it must never break a render or a lookup */ }
@@ -3953,18 +4092,167 @@ function kjrSlabMeta(item) {
   var grader = r.grader || String(item.grader || '').trim().toUpperCase() || '?';
   var grade = r.grade || String(item.grade || '').trim() || '?';
   var key = r.grader === 'PSA' ? 'psa' : r.grader === 'CGC' ? 'cgc' : r.grader === 'BGS' ? 'bgs' : r.grader === 'TAG' ? 'tag' : 'other';
-  return { grader: grader, grade: grade + (r.pristine ? ' ★' : ''), key: key, pristine: !!r.pristine };
+  // num is the grade alone ("10", "9.5", "?"), grade is what the tile and the inspector print (a pristine ten carries its star)
+  return { grader: grader, grade: grade + (r.pristine ? ' ★' : ''), key: key, pristine: !!r.pristine, num: grade };
 }
-// Drawn slab: grey case, grader-coloured label bar (grader left, grade right), card art inset below.
-// size 'tile' is the full slab for the grid, size 'thumb' is the list thumbnail with its grader bar.
-// graderGradeBadge() is untouched, the table keeps its badge column.
+
+// ── Drawn slabs (v4.4): a clear acrylic case round a dark holder, a label printed from the row, and the card in its recess. TAG and PSA each have
+// their own label (black with a white rule and a QR block, white with a red edge and a barcode), every other grader a neutral one. HTML and CSS
+// only, no pictures. Every line of text comes from the row (name, grader, grade, cert) or from what the image map learned with the card's picture
+// (set name, and the release year when TCGdex gave one). A line with no data is left out, nothing is made up. The drawing is decorative
+// (aria-hidden), the tile and the inspector say the same in text.
+
+// The word under the numeral, the grading companies' own names, shortened to fit a label: PSA 10 is GEM MT where the others say GEM MINT, a half
+// grade takes the whole grade's word with a +, and a pristine ten (TAG, CGC, BGS) says PRISTINE. Beckett calls its 10 Pristine and its 9.5 Gem
+// Mint, CGC calls its 9.5 Mint+ (checked against the companies' scales, 14/12/2026). '' for a grade with no word.
+var KJR_GRADE_WORDS = {
+  '10': 'GEM MINT', '9.5': 'MINT+', '9': 'MINT', '8.5': 'NM-MT+', '8': 'NM-MT', '7.5': 'NM+', '7': 'NM', '6.5': 'EX-MT+', '6': 'EX-MT',
+  '5.5': 'EX+', '5': 'EX', '4.5': 'VG-EX+', '4': 'VG-EX', '3.5': 'VG+', '3': 'VG', '2.5': 'GOOD+', '2': 'GOOD', '1.5': 'FAIR', '1': 'POOR'
+};
+function kjrGradeWord(key, num, pristine) {
+  if (pristine) return 'PRISTINE';
+  if (key === 'psa' && num === '10') return 'GEM MT';
+  if (key === 'bgs' && num === '10') return 'PRISTINE';
+  if (key === 'bgs' && num === '9.5') return 'GEM MINT';
+  return Object.prototype.hasOwnProperty.call(KJR_GRADE_WORDS, num) ? KJR_GRADE_WORDS[num] : '';
+}
+// A variant a PSA label prints under the card name, only when the row's name plainly says so: RH or Reverse Holo, 1st Edition, Shadowless, Alt Art,
+// Full Art, Holo. The first match wins, so Reverse Holo is read before Holo. '' when the name says none of them.
+var KJR_SLAB_VARIANTS = [
+  [/(?:^|[^A-Za-z])RH(?![A-Za-z])|\brev(?:erse)?[\s-]?holo/i, 'REVERSE HOLO'],
+  [/\b1st[\s-]?ed(?:ition)?\b/i, '1ST EDITION'],
+  [/\bshadowless\b/i, 'SHADOWLESS'],
+  [/\balt(?:ernate)?[\s-]?art\b/i, 'ALT ART'],
+  [/\bfull[\s-]?art\b/i, 'FULL ART'],
+  [/\bholo(?:foil)?\b/i, 'HOLO']
+];
+function kjrSlabVariant(name) {
+  var n = String(name == null ? '' : name);
+  for (var i = 0; i < KJR_SLAB_VARIANTS.length; i++) if (KJR_SLAB_VARIANTS[i][0].test(n)) return KJR_SLAB_VARIANTS[i][1];
+  return '';
+}
+// The card name a label prints: the row's name with a grader and grade it carries ("PSA 10"), the words only a label prints (Pristine, Black Label,
+// Gem Mint) and the slab's own grader code at either end taken out, then cut where the card number starts (_baseCardName, so "Umbreon VMAX
+// 215/203" and "Zapdos 42 RH" print as "UMBREON VMAX" and "ZAPDOS"), capitals, at most 60 characters. '' when nothing is left.
+function kjrSlabLabelName(name, graderCode) {
+  var n = String(name == null ? '' : name).replace(/\s+/g, ' ').trim();
+  n = n.replace(/\b(?:PSA|CGC|TAG|ACE|BGS|SGC)\s*-?\s*\d{1,2}(?:\.5)?\b/gi, ' ').replace(/\b(?:PRISTINE|BLACK\s+LABEL|GEM\s+MINT|GEM\s+MT)\b/gi, ' ');
+  if (/^[A-Z]{3}$/.test(graderCode || '')) n = n.replace(new RegExp('^\\s*' + graderCode + '\\b|\\b' + graderCode + '\\s*$', 'i'), ' ');
+  n = n.replace(/\(\s*\)/g, ' ').replace(/\s+/g, ' ').trim();
+  var base = typeof _baseCardName === 'function' ? _baseCardName(n) : n;
+  base = String(base == null ? '' : base).replace(/^[\s,;:.\-–|\/&(]+|[\s,;:.\-–|\/&)]+$/g, '').replace(/\s+/g, ' ').trim();
+  return base.toUpperCase().slice(0, 60).trim();
+}
+// What a slab label prints, as data: { key, grader, num, word, pristine, name, set, number, variant, cert }. st is the row's art state
+// (kjrArtState), a 'hit' of which names the image-map entry that may know the card's set and year. The row's own set wins over the learned one, and a
+// learned year is printed only beside the learned set or with no set on the row, so a year never sits beside a set it does not belong to.
+// grader is '' when the row names none (a bare grade), the label then prints no grader line rather than a "?".
+function kjrSlabLabelInfo(item, st, meta) {
+  item = item || {};
+  meta = meta || kjrSlabMeta(item);
+  var raw = String(item.name == null ? '' : item.name);
+  var no = typeof _tcgdexNumber === 'function' ? _tcgdexNumber(raw) : '';
+  var learned = st && st.state === 'hit' && st.key ? kjrCardMetaByKey(st.key) : null;
+  var rowSet = kjrCleanSetName(item.set);
+  var set = rowSet || (learned ? learned.set : '');
+  var year = learned && learned.year && (!rowSet || rowSet.toLowerCase() === learned.set.toLowerCase()) ? learned.year : '';
+  var num = String(meta.num == null ? '?' : meta.num).slice(0, 5);
+  return {
+    key: meta.key,
+    grader: meta.grader === '?' ? '' : meta.grader,
+    num: num,
+    word: kjrGradeWord(meta.key, num, meta.pristine),
+    pristine: !!meta.pristine,
+    name: kjrSlabLabelName(raw, meta.grader),
+    set: [year, set.toUpperCase()].filter(Boolean).join(' '),
+    number: no ? '#' + no : '',
+    variant: kjrSlabVariant(raw),
+    cert: String(item.certNo == null ? '' : item.certNo).replace(/\s+/g, ' ').trim().slice(0, 14)
+  };
+}
+// Two decorative codes drawn from a cert number, the same cert always the same pattern. They encode nothing, they only make the label read as a TAG or a
+// PSA one. kjrCertBits hashes the cert (FNV-1a) and steps the hash as a xorshift stream of n bits.
+function kjrCertBits(cert, n) {
+  var h = 2166136261;
+  for (var i = 0; i < cert.length; i++) { h ^= cert.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
+  var x = h || 1, bits = [];
+  for (var k = 0; k < n; k++) { x ^= x << 13; x >>>= 0; x ^= x >>> 17; x ^= x << 5; x >>>= 0; bits.push((x >>> 11) & 1); }
+  return bits;
+}
+// TAG's QR block: 15 by 15 modules, three finder squares, the middle left clear as a logo would be. One path of run-length rows, a few hundred characters.
+function kjrQrSvg(cert) {
+  var N = 15, bits = kjrCertBits(cert, N * N), d = '';
+  [[0, 0], [10, 0], [0, 10]].forEach(function (p) {
+    d += 'M' + p[0] + ' ' + p[1] + 'h5v5h-5zM' + (p[0] + 1) + ' ' + (p[1] + 1) + 'v3h3v-3zM' + (p[0] + 2) + ' ' + (p[1] + 2) + 'h1v1h-1z';
+  });
+  for (var y = 0; y < N; y++) {
+    var run = 0;
+    for (var x = 0; x <= N; x++) {
+      var on = x < N && bits[y * N + x] === 1 && !(x < 6 && y < 6) && !(x > 8 && y < 6) && !(x < 6 && y > 8) && !(x > 5 && x < 9 && y > 5 && y < 9);
+      if (on) run++;
+      else if (run) { d += 'M' + (x - run) + ' ' + y + 'h' + run + 'v1h-' + run + 'z'; run = 0; }
+    }
+  }
+  return '<svg class="kjr-sl-qrc" viewBox="0 0 15 15" aria-hidden="true" focusable="false" shape-rendering="crispEdges"><path fill-rule="evenodd" d="' + d + '"/></svg>';
+}
+// PSA's barcode: bars one or two units wide with gaps of one or two, stretched to the box it sits in.
+function kjrBarcodeSvg(cert) {
+  var bits = kjrCertBits(cert, 60), d = '', x = 0, i = 0;
+  while (x < 46 && i < 58) {
+    var w = bits[i] ? 2 : 1;
+    d += 'M' + x + ' 0h' + w + 'v9h-' + w + 'z';
+    x += w + (bits[i + 1] ? 2 : 1);
+    i += 2;
+  }
+  return '<svg class="kjr-sl-bar" viewBox="0 0 ' + x + ' 9" preserveAspectRatio="none" aria-hidden="true" focusable="false" shape-rendering="crispEdges"><path d="' + d + '"/></svg>';
+}
+// The label itself. Every text goes through kjrEscape. Three drawings:
+//   TAG   black, a thin white rule, the white TAG plate on the top edge. Lines: name, set (year first), #number. A QR block with the cert set
+//         vertically (only when there is a cert), the grade numeral over its word on the right
+//   PSA   white with a red edge. Lines: set (year first), name, variant. The #number, the word and the numeral on the right, then a row of
+//         barcode, PSA plate and cert (barcode and cert only when there is a cert)
+//   other neutral (CGC, BGS, SGC, ACE, a bare grade). Lines: the grader (when the row names one), name, the set or else the #number. Numeral and word right
+function kjrSlabLabelHtml(info) {
+  var E = kjrEscape;
+  var open = '<span class="kjr-slab-label kjr-g-' + E(info.key) + '">';
+  var line = function (t) { return t && typeof t === 'object' ? '<span class="' + t.cls + '">' + E(t.text) + '</span>' : '<span>' + E(t) + '</span>'; };
+  var lines = function (arr) { return '<span class="kjr-sl-lines">' + arr.filter(Boolean).map(line).join('') + '</span>'; };
+  var word = info.word ? '<span class="kjr-sl-word">' + E(info.word) + '</span>' : '';
+  var num = '<span class="kjr-sl-num">' + E(info.num) + '</span>';
+  var cert = info.cert ? '<span class="kjr-sl-cert">' + E(info.cert) + '</span>' : '';
+  if (info.key === 'tag') {
+    return open + '<span class="kjr-sl-mark">TAG</span>' + lines([info.name, info.set, info.number]) +
+      (info.cert ? '<span class="kjr-sl-qr">' + kjrQrSvg(info.cert) + cert + '</span>' : '') +
+      '<span class="kjr-sl-grade">' + num + word + '</span></span>';
+  }
+  if (info.key === 'psa') {
+    return open + lines([info.set, info.name, info.variant]) +
+      '<span class="kjr-sl-grade">' + (info.number ? '<span class="kjr-sl-no">' + E(info.number) + '</span>' : '') + word + num + '</span>' +
+      '<span class="kjr-sl-foot">' + (info.cert ? kjrBarcodeSvg(info.cert) : '<span></span>') + '<span class="kjr-sl-mark">PSA</span>' + (cert || '<span></span>') + '</span></span>';
+  }
+  return open + lines([info.grader ? { cls: 'kjr-sl-gname', text: info.grader } : '', info.name, info.set || info.number]) +
+    '<span class="kjr-sl-grade">' + num + word + '</span></span>';
+}
+// Drawn slab: the case (.kjr-slab, the clear ring), the holder inside it, the label and the card's recess below. size 'tile' is the full slab for
+// the grid, the Overview and the inspector, size 'thumb' is the list thumbnail: the card with a mini label strip along its top edge in the grader's look
+// (the stylesheet draws it). graderGradeBadge() is untouched, the table keeps its badge column.
 function kjrSlabArtHtml(item, size) {
   var meta = kjrSlabMeta(item);
   var st = kjrArtState(item, 'slabs');
   if (size === 'thumb') return kjrArtSlot(st, 't', 'kjr-thumb kjr-thumb-slab kjr-g-' + meta.key);
-  return '<span class="kjr-slab" aria-hidden="true">' +
-    '<span class="kjr-slab-label kjr-g-' + meta.key + '"><span>' + kjrEscape(meta.grader) + '</span><span>' + kjrEscape(meta.grade) + '</span></span>' +
-    kjrArtSlot(st, 'c', 'kjr-slab-art') + '</span>';
+  return '<span class="kjr-slab kjr-slab-' + meta.key + '" aria-hidden="true"><span class="kjr-slab-in">' +
+    kjrSlabLabelHtml(kjrSlabLabelInfo(item, st, meta)) + kjrArtSlot(st, 'c', 'kjr-slab-art') + '</span></span>';
+}
+// A slab placeholder filled late has just learned its card's set with the picture (kjrRememberCardImage), so its label is drawn again from the row as it
+// is now, by the same functions that drew it first. Only a placeholder that carries its row's id (data-slab) can be found again.
+function kjrSlabLabelRefresh(slot) {
+  try {
+    var sid = slot.getAttribute('data-slab');
+    var row = sid ? kjrSlabRow(sid) : null;
+    var label = slot.previousElementSibling;
+    if (!row || !label || !label.classList || !label.classList.contains('kjr-slab-label')) return;
+    label.outerHTML = kjrSlabLabelHtml(kjrSlabLabelInfo(row, kjrArtState(row, 'slabs')));
+  } catch (e) { /* cosmetic, the label keeps what it had */ }
 }
 function kjrThumbHtml(item, table) {
   if (table === 'slabs') return kjrSlabArtHtml(item, 'thumb');
@@ -3993,9 +4281,10 @@ function kjrApplyArt(keys, settled) {
       el.insertAdjacentHTML('afterbegin', kjrImgTag(st.base, sz));
       kjrArtSet(el, _kjrImgSeen[kjrImgSrc(st.base, sz)] ? 'loaded' : 'loading');
       kjrArtCheck(el);
+      if (el.getAttribute('data-slab')) kjrSlabLabelRefresh(el); // a slab's label may now know the set (v4.4)
       drawn++;
     } else {
-      kjrArtSet(el, 'none', st.why); // an answered miss, or a picture that failed
+      kjrArtSet(el, 'none', st.why, st.langTag); // an answered miss, or a picture that failed
     }
   }
   return drawn;
@@ -4035,14 +4324,19 @@ window.addEventListener('storage', function (e) {
   }
   if (e && e.key === KJR_SLAB_LINK_KEY) _kjrSlabMem = null;
 });
-// Whatever the debounce still holds is written the moment the page can go away.
-function kjrImgOnVisibility() { if (typeof document !== 'undefined' && document.visibilityState === 'hidden') kjrImgMapFlush(); }
+// Whatever the debounce still holds is written the moment the page can go away. A tab that comes back lets the background lane go on (it
+// stood down while the tab was hidden, kjrArtHeld): a backfill that has begun looks the rows over again, and the queue is pumped either way.
+function kjrImgOnVisibility() {
+  if (typeof document === 'undefined') return;
+  if (document.visibilityState === 'hidden') { kjrImgMapFlush(); return; }
+  try { if (_kjrArtBf.started) kjrArtBackfill(); kjrImgPump(); } catch (e) { /* cosmetic, the lookups are only art */ }
+}
 window.addEventListener('pagehide', function () { kjrImgMapFlush(); });
 document.addEventListener('visibilitychange', kjrImgOnVisibility);
 window.addEventListener('online', function () { kjrImgPump(); });
 
-// ── Lazy backfill. Only rows on screen are looked up, at most KJR_IMG_CONCURRENCY at once and
-// KJR_IMG_GAP_MS apart. No IntersectionObserver (the test sandbox) means no lookups at all.
+// ── Lazy lookups, the viewport lane. A row on screen is looked up first, at most KJR_IMG_CONCURRENCY at once and KJR_IMG_GAP_MS apart.
+// No IntersectionObserver (the test sandbox) means no lookups from here. Every other row is the background lane's (kjrArtBackfill, v4.4).
 function kjrImgJobFromEl(el) {
   return {
     key: el.getAttribute('data-ik') || '', tcg: el.getAttribute('data-tcg') || '',
@@ -4115,20 +4409,33 @@ function kjrArtQueued(el, state, why) {
   if (!el || typeof el.hasAttribute !== 'function' || !el.hasAttribute('data-need')) return;
   kjrArtSet(el, state, why);
 }
-function kjrQueueCardImage(job, el) {
+// opts (v4.4, the backfill's): bg queues a job no row asked for (it runs on the background lane, see kjrImgPick), front puts it ahead of
+// the background jobs already waiting, defer leaves the pump to the caller (one pump after a whole pass, not one per row). A job queued
+// from the viewport (an element) is a viewport job whatever opts says.
+function kjrQueueCardImage(job, el, opts) {
   if (!job || !job.key) return false;
   var q = _kjrImgQ;
+  var bg = !!(opts && opts.bg) && !el, front = !!(opts && opts.front);
   var queued = q.byKey[job.key];
-  if (queued) { if (el && queued.els.indexOf(el) < 0) queued.els.push(el); kjrArtQueued(el, kjrOnline() ? 'loading' : 'none'); return false; }
+  if (queued) {
+    if (el && queued.els.indexOf(el) < 0) queued.els.push(el);
+    if (bg && !queued.bg) { queued.bg = true; queued.viewport = false; } // a viewport job the backfill wants as well: it now runs even if its row scrolls away
+    if (front && queued.bg) { var at = q.jobs.indexOf(queued); if (at > 0) { q.jobs.splice(at, 1); q.jobs.unshift(queued); } } // still waiting: to the head
+    kjrArtQueued(el, kjrOnline() ? 'loading' : 'none');
+    // a row coming on screen turns a waiting background job into one somebody is looking at, so the queue is looked at again
+    if (!(opts && opts.defer)) kjrImgPump();
+    return false;
+  }
   var cool = _kjrImgCool[job.key];
   if (cool && cool > Date.now()) { kjrArtQueued(el, 'none', 'fail'); return false; }
   if (kjrJobSettled(job)) { kjrApplyArt([job.key]); return false; }
   job.els = el ? [el] : [];
   job.viewport = !!el; // a lookup that came from the viewport is dropped if its row scrolls away first
+  job.bg = bg;         // a lookup nobody is looking at: the background lane, never dropped for being off screen
   q.byKey[job.key] = job;
-  q.jobs.push(job);
+  if (front) q.jobs.unshift(job); else q.jobs.push(job);
   kjrArtQueued(el, kjrOnline() ? 'loading' : 'none');
-  kjrImgPump();
+  if (!(opts && opts.defer)) kjrImgPump();
   return true;
 }
 function kjrImgJobVisible(job) {
@@ -4139,33 +4446,92 @@ function kjrImgJobVisible(job) {
   }
   return false;
 }
+// A job somebody is waiting on: every job the viewport queued, and every job queued with no flag at all (the only kind there was before
+// v4.4). A background job (the backfill's, job.bg) is hot only while a row on screen has attached itself to it, then it goes first.
+function kjrImgJobHot(job) {
+  if (!job.bg) return true;
+  var els = job.els || [];
+  for (var i = 0; i < els.length; i++) {
+    var el = els[i];
+    if (el && el._kjrVis !== false && el.isConnected !== false) return true;
+  }
+  return false;
+}
+// Is something else writing rows, or is nobody looking? Only the background lane stands down for it (a job somebody is looking at never
+// waits on it): a price pass, a bulk refresh or its question, a hand lookup or a card refresh in flight (the price lane writes the same
+// rows, ids and prices both, and a lookup bills into the queue it holds), a hidden tab, and a first sync pull that has not landed yet (an
+// id written before the cloud merge would win it as a dirty row and meet a version conflict at the flush). Once a pull has landed the
+// lane no longer waits on the flag, a later pull that fails or is forced only resets it for a moment and would stall the lane for the
+// session. Each flag is read with typeof, one that is not there holds nothing back.
+function kjrArtHeld() {
+  try {
+    if (typeof document !== 'undefined' && (document.hidden === true || document.visibilityState === 'hidden')) return true;
+    if (typeof _syncPullLoaded !== 'undefined') {
+      if (_syncPullLoaded === true) _kjrArtBf.pulled = true;
+      else if (!_kjrArtBf.pulled) return true;
+    }
+    if (typeof _bulkRefreshRunning !== 'undefined' && _bulkRefreshRunning) return true;
+    if (typeof _queueRunning !== 'undefined' && _queueRunning) return true;
+    if (typeof _kjrLookupsOpen !== 'undefined' && _kjrLookupsOpen > 0) return true;
+    if (typeof _kjrBulkAsking !== 'undefined' && _kjrBulkAsking) return true;
+  } catch (e) { /* a flag that cannot be read holds nothing back */ }
+  return false;
+}
+// What goes next, and when: { i, bg, wait } (an index into q.jobs, whether it is a background job, ms to wait), or null when nothing can
+// start now (a lookup that ends, an 'online' event or the backfill's retry pumps again). The first hot job goes first, with the
+// viewport's own 6 at once and KJR_IMG_GAP_MS apart. Background jobs only go while no hot job waits, with their own KJR_IMG_BG_CONCURRENCY
+// places, KJR_IMG_BG_GAP_MS after any start, and not while the lane is held (kjrArtHeld). The 3-failures pause stops both.
+function kjrImgPick(q, now) {
+  var hot = -1, cold = -1;
+  for (var i = 0; i < q.jobs.length && hot < 0; i++) {
+    if (kjrImgJobHot(q.jobs[i])) hot = i; else if (cold < 0) cold = i;
+  }
+  if (hot >= 0) {
+    if (q.active - q.activeBg >= KJR_IMG_CONCURRENCY) return null; // every place is taken, a lookup that ends pumps again
+    return { i: hot, bg: false, wait: Math.max(q.pauseUntil - now, q.lastStart + KJR_IMG_GAP_MS - now) };
+  }
+  if (cold >= 0 && q.activeBg < KJR_IMG_BG_CONCURRENCY) {
+    if (kjrArtHeld()) { kjrArtBackfillLater(); return null; }
+    return { i: cold, bg: true, wait: Math.max(q.pauseUntil - now, q.lastStart + KJR_IMG_BG_GAP_MS - now) };
+  }
+  return null;
+}
 function kjrImgPump() {
   var q = _kjrImgQ;
-  if (q.timer) return;
-  while (q.jobs.length && q.active < KJR_IMG_CONCURRENCY) {
+  while (q.jobs.length) {
     if (!kjrOnline()) return; // the 'online' event pumps again
     var now = Date.now();
-    var wait = Math.max(q.pauseUntil - now, q.lastStart + KJR_IMG_GAP_MS - now);
-    if (wait > 0) {
-      q.timer = setTimeout(function () { q.timer = 0; kjrImgPump(); }, wait);
+    var pick = kjrImgPick(q, now);
+    if (!pick) return;
+    if (pick.wait > 0) {
+      // One timer for the whole queue. A job that can go sooner than the timer already set (a viewport job arriving while the lane waits
+      // out a background job's longer gap) moves it earlier, never later.
+      var at = now + pick.wait;
+      if (q.timer && q.timerAt <= at) return;
+      if (q.timer) clearTimeout(q.timer);
+      q.timerAt = at;
+      q.timer = setTimeout(function () { q.timer = 0; kjrImgPump(); }, pick.wait);
       return;
     }
-    var job = q.jobs.shift();
+    var job = q.jobs.splice(pick.i, 1)[0];
     if (job.viewport && !kjrImgJobVisible(job)) { delete q.byKey[job.key]; continue; }
-    kjrImgStart(job);
+    kjrImgStart(job, pick.bg);
   }
 }
-function kjrImgStart(job) {
+function kjrImgStart(job, bg) {
   var q = _kjrImgQ;
   var keys = [job.key];
   q.active++;
+  if (bg) q.activeBg++;
   q.lastStart = Date.now();
   (job.els || []).forEach(function (el) { kjrArtQueued(el, 'loading'); }); // a slot that showed the whale while offline shimmers again now that it is asked
   kjrImgRun(job, keys).catch(function () { /* kjrImgRun handles its own failures */ }).then(function () {
     q.active--;
+    if (bg) q.activeBg--;
     delete q.byKey[job.key];
     try { kjrApplyArt(keys, true); } catch (e) { /* drawing is cosmetic */ }
     kjrImgPump();
+    if (bg) kjrArtBackfillIdle();
   });
 }
 function kjrImgCoolDown(key) {
@@ -4195,8 +4561,8 @@ async function kjrImgRun(job, keys) {
   var id = job.tcg || '';
   try {
     if (!id && job.single) {
-      // A Japanese single with no id (v3.80): find its card. resolveTcgdexId WRITES tcgdexId onto the object it is given, so it gets
-      // a shallow copy, and the row is only touched once the answer is in and still fits the row as it is NOW.
+      // A single with no id, Japanese (v3.80) or English (v4.4): find its card. resolveTcgdexId WRITES tcgdexId onto the object it is
+      // given, so it gets a shallow copy, and the row is only touched once the answer is in and still fits the row as it is NOW.
       var srow = kjrSingleRow(job.single);
       if (!srow) return; // deleted meanwhile
       lang = _kjrTcgdexLang(srow.language);
@@ -4208,7 +4574,9 @@ async function kjrImgRun(job, keys) {
         id = typed;
         keys.push(typedKey);
       } else {
-        if (lang !== 'ja') return; // only a Japanese single is looked up here, an English single's id comes from the price lane
+        // A background job can wait minutes for its turn, so the row is asked again as it is now: it may have become a custom card, a
+        // Dealer Desk row, a lot, a language this lookup does not cover, or have a fresh miss. Then there is nothing to look up.
+        if (kjrArtState(srow, 'singles').state !== 'need') return;
         var ssig = kjrSlabSig(srow);
         var copy = Object.assign({}, srow);
         var report = {};
@@ -4225,6 +4593,8 @@ async function kjrImgRun(job, keys) {
           keys.push(theirKey);
         } else if (kjrSlabSig(live) !== ssig) {
           return; // the name, language or set changed meanwhile: this answer is for an older row, the next render asks again
+        } else if (kjrArtState(live, 'singles').state !== 'need') {
+          return; // it stopped being a row to look up while we asked (a custom card, a Dealer Desk row, a lot, another language): nothing is written, not even a miss
         } else if (!id) {
           // resolveTcgdexId swallows its own errors, report.transient says "could not tell", and so does being offline
           if (report.transient || !kjrOnline()) kjrImgUnanswered(job, report);
@@ -4279,11 +4649,109 @@ async function kjrImgRun(job, keys) {
     if (!res.ok) throw new Error('HTTP ' + res.status);
     var data = await res.json();
     q.fails = 0;
-    if (data && kjrRememberCardImage(id, data.image, lang)) return;
+    if (data && kjrRememberCardImage(id, data.image, lang, data)) return; // the card goes along, so its set name is kept with the picture (v4.4)
     kjrRememberCardImageMiss(id, lang); // the card exists but has no usable image
   } catch (e) {
     kjrImgCoolDown(job.key);
   }
+}
+
+// ── The background backfill (v4.4). Before it, a lookup only started once its row scrolled into view, so a collection of some 800 singles
+// and 160 slabs filled in as fast as somebody scrolled. kjrArtBackfill walks both tables and queues every row that still needs a lookup with
+// no element, so a job is never dropped for being off screen. It starts about 12 seconds after load (kjrStartOwnerApp), stands down by
+// itself while something else is writing rows (kjrArtHeld) and looks again later, and stops once no row needs a lookup. Ids and misses are
+// written exactly as the viewport's lookups write them. A local preview and the Dealer Desk fixture never run it, its lookups write ids onto rows.
+function kjrArtBackfillOff() {
+  try {
+    if (typeof isLocalhostPreview === 'function' && isLocalhostPreview()) return true;
+    if (typeof _kjrDealerPreviewOnly === 'function' && _kjrDealerPreviewOnly()) return true;
+  } catch (e) { /* not a preview */ }
+  return false;
+}
+// The queue job for a row's state, the shape kjrImgJobFromEl reads off a placeholder: key, tcg, slab, single, lang.
+function kjrArtJob(st) {
+  return { key: st.key, tcg: st.tcg || '', slab: st.slab || '', single: st.single || '', lang: st.lang || 'en' };
+}
+// Every row of Singles and Slabs whose state is 'need', the Available ones first: [{ table, row, st }].
+function kjrArtNeedRows() {
+  var now = [], later = [];
+  ['singles', 'slabs'].forEach(function (table) {
+    var rows = (typeof DB !== 'undefined' && DB && Array.isArray(DB[table])) ? DB[table] : [];
+    for (var i = 0; i < rows.length; i++) {
+      var row = rows[i];
+      if (!row || row.id == null) continue;
+      var st = kjrArtState(row, table);
+      if (st.state !== 'need') continue;
+      (String(row.status || 'Available') === 'Sold' ? later : now).push({ table: table, row: row, st: st });
+    }
+  });
+  return now.concat(later);
+}
+// Look again in a moment, with one timer. The first wait is KJR_ART_RETRY_MS and it doubles each time the backfill stands down in a row, up
+// to KJR_ART_RETRY_MAX_MS. ms asks for a wait of its own (kjrArtBackfillIdle). A backfill that has begun goes over the rows again, one that
+// has not (the timer is for rows a save added) only pumps the queue.
+function kjrArtBackfillLater(ms) {
+  var st = _kjrArtBf;
+  if (st.timer) return;
+  var wait = ms > 0 ? ms : Math.min(KJR_ART_RETRY_MAX_MS, KJR_ART_RETRY_MS * Math.pow(2, Math.min(st.tries, 6)));
+  if (!(ms > 0)) st.tries++;
+  st.timer = setTimeout(function () { st.timer = 0; if (st.started) kjrArtBackfill(); else kjrImgPump(); }, wait);
+}
+// One pass: returns how many lookups it queued. Calling it again queues nothing twice (the queue keeps one job per key), and a pass over
+// rows that need nothing queues nothing and sets no timer, which is how it stops. Never throws.
+function kjrArtBackfill() {
+  var st = _kjrArtBf;
+  try {
+    if (kjrArtBackfillOff()) return 0;
+    st.started = true;
+    var need = kjrArtNeedRows();
+    // held: stand down and keep the one timer that is already waiting (asking again must not stretch its wait), else set it
+    if (need.length && kjrArtHeld()) { kjrArtBackfillLater(); return 0; }
+    if (st.timer) { clearTimeout(st.timer); st.timer = 0; } // this look is the one the timer was waiting for
+    st.tries = 0;
+    if (!need.length) return 0; // nothing needs a lookup: it stops here
+    var n = 0;
+    for (var i = 0; i < need.length; i++) {
+      if (kjrQueueCardImage(kjrArtJob(need[i].st), null, { bg: true, defer: true })) n++;
+    }
+    kjrImgPump();
+    return n;
+  } catch (e) { return 0; }
+}
+// Just these rows of a table ('singles' or 'slabs'), the ones a save, a Smart Add, an import or an eBay completion has added or changed. They
+// go ahead of the backlog, in the order given, and only if they still need a lookup. Never throws: it runs after a save, and art is cosmetic.
+function kjrArtBackfillRows(table, ids) {
+  try {
+    if (table !== 'singles' && table !== 'slabs') return 0;
+    if (kjrArtBackfillOff()) return 0;
+    var list = Array.isArray(ids) ? ids : (ids == null ? [] : [ids]);
+    if (!list.length) return 0;
+    var byId = Object.create(null);
+    ((typeof DB !== 'undefined' && DB && Array.isArray(DB[table])) ? DB[table] : []).forEach(function (r) { if (r && r.id != null) byId[String(r.id)] = r; });
+    var n = 0;
+    for (var i = list.length - 1; i >= 0; i--) { // each goes to the head, so the last id is queued first and the first id ends up at the front
+      var row = byId[String(list[i])];
+      if (!row) continue;
+      var st = kjrArtState(row, table);
+      if (st.state !== 'need') continue;
+      if (kjrQueueCardImage(kjrArtJob(st), null, { bg: true, front: true, defer: true })) n++;
+    }
+    kjrImgPump();
+    return n;
+  } catch (e) { return 0; }
+}
+// The background jobs have all finished. Rows a failed lookup left behind (its minute of cool-down is still running) get one more pass
+// once the minute is up, at most KJR_ART_PASSES times a session, so a bad minute on the network does not leave art missing until the next load.
+// Nothing is scheduled when no row needs a lookup, which is the normal end.
+function kjrArtBackfillIdle() {
+  try {
+    var st = _kjrArtBf, q = _kjrImgQ;
+    if (!st.started || st.timer || st.passes >= KJR_ART_PASSES || q.activeBg > 0) return;
+    for (var i = 0; i < q.jobs.length; i++) { if (q.jobs[i].bg) return; } // more background work is still waiting
+    if (kjrArtBackfillOff() || !kjrArtNeedRows().length) return;
+    st.passes++;
+    kjrArtBackfillLater(KJR_IMG_COOL_MS + 1000);
+  } catch (e) { /* a retry that is not scheduled costs only art */ }
 }
 
 // ── Tiles. A tile is one <button>, the grid container has ONE delegated click listener.
@@ -6189,7 +6657,7 @@ function kjrInspectBindRows() {
     if (!data || !data.image) return null;
     // Card art cache (v3.69): this fetch already returned the image base, keep it for the list thumbnails.
     // Local map only, never a data row. kjrRememberCardImage swallows its own errors.
-    if (typeof kjrRememberCardImage === 'function') kjrRememberCardImage(entry.id, data.image, lang);
+    if (typeof kjrRememberCardImage === 'function') kjrRememberCardImage(entry.id, data.image, lang, data);
     var objUrl = await kjrIntroCachedImage(data.image + '/high.webp');
     var tex = await kjrIntroLoadTexture(THREE, objUrl);
     return tex || null;

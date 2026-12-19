@@ -2758,8 +2758,13 @@ async function _syncMutate(operations, mutationId) {
     }
     if (!body || typeof body !== 'object') throw new Error('invalid_sync_response');
     if (body.ok === false && body.code === 'version_conflict' && _validSyncConflictSet(operations, body.conflicts)) {
+      // The caller may settle every conflict quietly (identical bytes). The
+      // record and the state it replaced travel with the outcome, so
+      // _syncDiagRetractQuietConflict can undo exactly this failure.
+      const before = { failure: _syncDiagnostics.failures.write, retryReview: _syncDiagnostics.retryReview };
       _syncDiagRecordFailure('write', 'version_conflict');
-      return { ok: false, code: 'version_conflict', mutation_id: payload.mutation_id, conflicts: body.conflicts };
+      return { ok: false, code: 'version_conflict', mutation_id: payload.mutation_id, conflicts: body.conflicts,
+        diagnostic: { recorded: _syncDiagnostics.failures.write, before } };
     }
     if (!r.ok || body.ok !== true || body.mutation_id !== payload.mutation_id ||
         !_validSyncResultSet(operations, body.results)) {
@@ -2774,6 +2779,22 @@ async function _syncMutate(operations, mutationId) {
     _syncDiagRecordFailure('write', error);
     throw error;
   }
+}
+
+// Call only once _adoptIdenticalServerCopy has settled every conflict in the
+// outcome. Nothing was discarded, so the version_conflict failure would send
+// the user to a Changelog entry that does not exist. Put the write failure and
+// retry review back as they were before that response. A newer write failure
+// recorded since is real, so it stays.
+function _syncDiagRetractQuietConflict(outcome) {
+  const diagnostic = outcome && outcome.diagnostic;
+  if (!diagnostic || !diagnostic.recorded || _syncDiagnostics.failures.write !== diagnostic.recorded) return false;
+  if (diagnostic.before.failure) _syncDiagnostics.failures.write = diagnostic.before.failure;
+  else delete _syncDiagnostics.failures.write;
+  if (_syncDiagnostics.retryReview === null) _syncDiagnostics.retryReview = diagnostic.before.retryReview || null;
+  _syncDiagPersist();
+  _syncDiagRenderIndicator();
+  return true;
 }
 
 async function sbBatchUpsert(table, items, mutationQueueEpoch) {
@@ -5693,12 +5714,45 @@ function _persistConflictRecoveryTrash(snapshot) {
   return !!saved && JSON.stringify(saved) === JSON.stringify(snapshot);
 }
 
+// Two devices can write the same bytes (the v4.4 art backfill setting the same
+// tcgdexId on both, for example). The Worker compares row versions only, so the
+// second write still comes back as version_conflict. When the server copy's
+// synced data equals the local row's synced data, nothing was discarded, so
+// adopt the server copy and its version with no Changelog entry and no toast.
+// The row swap, cache write, rollback and dirty tokens match the restore path
+// in _resolveSyncConflict, which also drops local underscore fields.
+// Only a plain upsert qualifies. A delete or restore was itself rejected, a
+// tombstone or missing server row is a deletion, a row gone locally has no
+// bytes to compare, and a queued transaction (recovery is its plan entry) had
+// its companion rows rolled back, so each of those keeps the full notice.
+// Returns null when the conflict needs the full path.
+function _adoptIdenticalServerCopy(conflict, operation, recovery, key, index) {
+  if (recovery || operation.type !== 'upsert' || !SYNCED_TABLES.includes(conflict.table) ||
+      conflict.tombstone || !conflict.current || index < 0) return null;
+  const localRow = DB[key][index];
+  const current = _serverRowFromConflict(conflict.current, conflict.table);
+  if (!current || !_mutationDataEqual(_stripInternalData(localRow), _stripInternalData(current))) return null;
+  const tokens = _snapshotDirtyTokens(key, operation.id, JSON.stringify(localRow));
+  const before = DB[key].slice();
+  const beforeInventoryStorage = localStorage.getItem(STORAGE_KEY);
+  DB[key][index] = current;
+  if (!_persistInventoryCacheDirect('Conflict recovery could not be saved')) {
+    DB[key] = before;
+    _restoreStorageValues(new Map([[STORAGE_KEY, beforeInventoryStorage]]));
+    return { ok: false };
+  }
+  _kjrRerenderTable(key);
+  return { ok: true, key, tokens, preserveTrash: false, quiet: true };
+}
+
 function _resolveSyncConflict(conflict, operation, recovery) {
   if (!_validConflict(conflict) || !operation ||
       conflict.table !== operation.table || conflict.id !== operation.id) return { ok: false };
   const key = _dbKey(conflict.table);
   if (!Array.isArray(DB[key])) return { ok: false };
   const index = DB[key].findIndex(row => row.id === conflict.id);
+  const identical = _adoptIdenticalServerCopy(conflict, operation, recovery, key, index);
+  if (identical) return identical;
   const latestRow = index >= 0 ? DB[key][index] : null;
   const latest = latestRow
     ? { id: operation.id, ..._stripInternalData(latestRow) }
@@ -5841,8 +5895,10 @@ async function _flushDirtyToSupabaseBody() {
   for (const { tbl, key, records } of toSync) {
     try {
       // The CAS RPC accepts at most 100 operations per mutation.
-      for (let i = 0; i < records.length; i += 100) {
-        const chunk = records.slice(i, i + 100);
+      const chunks = [];
+      for (let i = 0; i < records.length; i += 100) chunks.push(records.slice(i, i + 100));
+      for (let c = 0; c < chunks.length; c++) {
+        const chunk = chunks[c];
         // A delete can run while this flush is waiting on an earlier table.
         // Never dispatch a stale snapshot for a row that is now absent.
         const currentIds = new Set(DB[key].map(row => row.id));
@@ -5887,14 +5943,32 @@ async function _flushDirtyToSupabaseBody() {
         } else {
           const ops = new Map(dispatch.map(record => [record.id, _upsertOperation(tbl, record.snapshot)]));
           const recordsById = new Map(dispatch.map(record => [record.id, record]));
+          let quiet = 0;
           for (const conflict of outcome.conflicts) {
             const record = recordsById.get(conflict.id);
             const resolution = record && _resolveSyncConflict(conflict, ops.get(conflict.id));
             if (resolution && resolution.ok) {
               flushed[key].set(conflict.id, new Set([...record.tokens, ...resolution.tokens]));
+              if (resolution.quiet) quiet++;
             }
           }
-          anyError = true;
+          if (outcome.conflicts.length > 0 && quiet === outcome.conflicts.length) {
+            // Every conflict settled quietly (identical bytes), so nothing was
+            // discarded and this one-transaction batch committed nothing. Its
+            // other rows go again as the next chunk. A row edited since its
+            // snapshot waits for the next flush rather than sending older
+            // bytes. Each retry is smaller than the batch before it.
+            _syncDiagRetractQuietConflict(outcome);
+            const settled = new Set(outcome.conflicts.map(conflict => conflict.id));
+            const retry = dispatch.filter(record => {
+              if (settled.has(record.id)) return false;
+              const row = DB[key].find(candidate => candidate.id === record.id);
+              return !row || JSON.stringify(row) === record.json;
+            });
+            if (retry.length && retry.length < dispatch.length) chunks.splice(c + 1, 0, retry);
+          } else {
+            anyError = true;
+          }
         }
       }
     } catch(e) {
@@ -6001,7 +6075,8 @@ async function saveAllToSupabase() {
       // Chunk into batches of 200 to stay under Supabase body size limits
       const chunks = [];
       for (let i = 0; i < snapshots[key].length; i += 200) chunks.push(snapshots[key].slice(i, i + 200));
-      for (const chunk of chunks) {
+      for (let c = 0; c < chunks.length; c++) {
+        const chunk = chunks[c];
         // If a row changed or was deleted while a prior chunk awaited, skip
         // this stale snapshot. Normal markDirty/saveData will upload the newer
         // state, while sbDelete owns absent rows.
@@ -6010,6 +6085,7 @@ async function saveAllToSupabase() {
           return current && !_deleteBlocksRow(tbl, snapshot) && JSON.stringify(current) === JSON.stringify(snapshot);
         });
         const outcome = dispatch.length ? await sbBatchUpsert(tbl, dispatch) : null;
+        let queued = 0;
         if (outcome && outcome.ok && !outcome.skipped) {
           const results = new Map(outcome.results.map(result => [result.id, result]));
           for (const snapshot of dispatch) {
@@ -6025,16 +6101,29 @@ async function saveAllToSupabase() {
         } else if (outcome && outcome.code === 'version_conflict') {
           const ops = new Map(dispatch.map(snapshot => [snapshot.id, _upsertOperation(tbl, snapshot)]));
           const conflictCleared = {};
+          let quiet = 0;
           outcome.conflicts.forEach(conflict => {
             const resolution = _resolveSyncConflict(conflict, ops.get(conflict.id));
             if (!resolution.ok) return;
+            if (resolution.quiet) quiet++;
             if (!conflictCleared[resolution.key]) conflictCleared[resolution.key] = new Map();
             conflictCleared[resolution.key].set(conflict.id, resolution.tokens);
           });
           _persistDirty(conflictCleared);
-          throw new Error('version_conflict');
+          if (!outcome.conflicts.length || quiet !== outcome.conflicts.length) throw new Error('version_conflict');
+          // Every conflict settled quietly (identical bytes), so nothing was
+          // discarded and this one-transaction batch committed nothing. Its
+          // other rows go again as the next chunk, through the same stale-row
+          // filter. Each retry is smaller than the batch before it.
+          _syncDiagRetractQuietConflict(outcome);
+          const settled = new Set(outcome.conflicts.map(conflict => conflict.id));
+          const retry = dispatch.filter(snapshot => !settled.has(snapshot.id));
+          if (retry.length && retry.length < dispatch.length) {
+            chunks.splice(c + 1, 0, retry);
+            queued = retry.length;
+          }
         }
-        done += chunk.length;
+        done += chunk.length - queued;
         showSyncProgress(done, total, 'Uploading ' + tbl + ' to cloud…');
       }
     }
@@ -8004,6 +8093,12 @@ function saveSmartAdd() {
   if (addedSingles + addedSlabs > 1) {
     clLog('add', '', 'Smart Add batch', addedSingles + ' single(s) + ' + addedSlabs + ' slab(s) in one batch');
   }
+  try {
+    if (typeof kjrArtBackfillRows === 'function') {
+      if (addedSingleRecords.length) kjrArtBackfillRows('singles', addedSingleRecords.map(rec => rec.id));
+      if (addedSlabRecords.length)   kjrArtBackfillRows('slabs',   addedSlabRecords.map(rec => rec.id));
+    }
+  } catch (e) { /* card art is cosmetic, never into the save path */ }
 }
 
 // =========== COMMAND BAR ===========
@@ -14364,6 +14459,7 @@ function _saveSingleNow(id) {
     const extra = _clDiff('singles', before, norm) || 'no field changes';
     clLog('edit', 'singles', norm.name, extra);
     _modalEditContexts.singles = null;
+    try { if (typeof kjrArtBackfillRows === 'function') kjrArtBackfillRows('singles', [norm.id]); } catch (e) { /* card art is cosmetic, never into the save path */ }
     return;
   } else {
     snapshotForUndo();
@@ -14377,6 +14473,7 @@ function _saveSingleNow(id) {
   // Audit: full snapshot on add, field-level diff on edit.
   const extra = _clSummary('singles', norm);
   clLog(id ? 'edit' : 'add', 'singles', norm.name, extra);
+  try { if (typeof kjrArtBackfillRows === 'function') kjrArtBackfillRows('singles', [norm.id]); } catch (e) { /* card art is cosmetic, never into the save path */ }
 }
 
 // =========== SLABS ===========
@@ -14723,6 +14820,7 @@ function _saveSlabNow(id) {
     const extraSlab = _clDiff('slabs', beforeSlab, norm) || 'no field changes';
     clLog('edit', 'slabs', norm.name, extraSlab);
     _modalEditContexts.slabs = null;
+    try { if (typeof kjrArtBackfillRows === 'function') kjrArtBackfillRows('slabs', [norm.id]); } catch (e) { /* card art is cosmetic, never into the save path */ }
     return;
   } else {
     snapshotForUndo();
@@ -14736,6 +14834,7 @@ function _saveSlabNow(id) {
   const extraSlab = id ? (_clDiff('slabs', beforeSlab, norm) || 'no field changes') : _clSummary('slabs', norm);
   clLog(id ? 'edit' : 'add', 'slabs', norm.name, extraSlab);
   if (id) _modalEditContexts.slabs = null;
+  try { if (typeof kjrArtBackfillRows === 'function') kjrArtBackfillRows('slabs', [norm.id]); } catch (e) { /* card art is cosmetic, never into the save path */ }
 }
 
 // ── TAG 10 rank helper ──────────────────────────────────────────────
@@ -18236,7 +18335,7 @@ async function fetchPriceFromTcgdex(item) {
     // Card art cache (v3.69): the card object already carries its image base, so keep it for the
     // Singles/Slabs thumbnails at no extra request. Local map only (kjr_card_images), never a data
     // row, never markDirty. Wrapped so it can never change what this function returns.
-    try { if (data && data.image && typeof kjrRememberCardImage === 'function') kjrRememberCardImage(id, data.image, lang); } catch (_) { /* art cache only */ }
+    try { if (data && data.image && typeof kjrRememberCardImage === 'function') kjrRememberCardImage(id, data.image, lang, data); } catch (_) { /* art cache only */ }
     if (!data || !data.pricing) return { error: 'not found' };
     const pricing = data.pricing;
 
@@ -22917,6 +23016,8 @@ async function importData() {
   if (type === 'singles') renderSingles();
   if (type === 'slabs')   renderSlabs();
   if (type === 'sales')   renderSales();
+  // The imported singles and slabs are looked up for card art in the background, ahead of the backfill's backlog (features.js, v4.4)
+  try { if (typeof kjrArtBackfillRows === 'function' && (type === 'singles' || type === 'slabs')) kjrArtBackfillRows(type, newItems.map(item => item.id)); } catch (e) { /* card art is cosmetic, never into the import */ }
   const el = document.getElementById('import-result');
   el.style.display = 'block';
   el.style.color = 'var(--green)';
@@ -24410,6 +24511,9 @@ function kjrStartOwnerApp() {
   setTimeout(() => { if (typeof purgeExpiredTrash === 'function') purgeExpiredTrash(); }, 5000);
   // The day's automatic pass. A lookup in flight at this mark makes it wait for the lookup instead of being dropped (_kjrAutoRun, v3.92), and so does the bulk refresh's open question (v3.93)
   setTimeout(() => { _kjrAutoRun(); }, 8000);
+  // The card art backfill (features.js, v4.4): every Singles and Slabs row still without art is looked up in the background, a little behind the day's pass. It stands down on its
+  // own while a pass, a bulk run or a lookup is writing rows, while the tab is hidden and until the sync pull has landed, and it looks again later (kjrArtBackfill)
+  setTimeout(() => { if (typeof kjrArtBackfill === 'function') kjrArtBackfill(); }, 12000);
 }
 const _kjrAuthGate = document.getElementById('kjr-auth-gate');
 if (!_kjrAuthGate || _kjrAuthGate.tagName !== 'SECTION') {

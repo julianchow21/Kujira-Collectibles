@@ -113,8 +113,8 @@ test('art states: a picture that failed to load says so on every redraw, not jus
   assert.deepEqual(plain(ctx.kjrArtState(row, 'singles')), { state: 'none', why: 'fail' });
   assert.match(ctx.kjrThumbHtml(row, 'singles'), /kjr-art-ph kjr-art-none" data-sz="t" role="img" aria-label="Image could not load" title="Image could not load"><\/span>$/);
   assert.match(ctx.kjrTileHtml(row, 'singles', false), /<span class="kjr-art kjr-tile-art kjr-art-ph kjr-art-none" data-sz="c" role="img" aria-label="Image could not load"/);
-  // no id and a miss are still "no image yet"
-  assert.deepEqual(plain(ctx.kjrArtState(single({ tcgdexId: '' }), 'singles')), { state: 'none' });
+  // no id (and no card number to look one up by, v4.4: a numbered English single is looked up now) and a miss are still "no image yet"
+  assert.deepEqual(plain(ctx.kjrArtState(single({ tcgdexId: '', name: 'Pikachu Promo' }), 'singles')), { state: 'none' });
   // the same answer from a placeholder already on the page, for a single and for a slab
   const slot = placeholder('swsh7-215');
   assert.deepEqual(plain(ctx.kjrSlotState(slot)), { state: 'none', why: 'fail' });
@@ -134,7 +134,7 @@ for (const mode of ['list', 'grid']) {
       single({ id: 's1', name: 'Umbreon VMAX 215/203', tcgdexId: 'swsh7-215' }),   // base known
       single({ id: 's2', name: 'Rayquaza VMAX 218/203', tcgdexId: 'swsh7-218' }),  // a lookup could find it
       single({ id: 's3', name: 'Pikachu 25', tcgdexId: 'zz-miss' }),               // a fresh miss
-      single({ id: 's4', name: 'Mew 8', tcgdexId: '' }),                           // nothing to resolve
+      single({ id: 's4', name: 'Mew Promo', tcgdexId: '' }),                       // nothing to resolve (no card number, a numbered English single is looked up since v4.4)
     ] });
     const { ctx, document } = await loadApp({ seed, localStorage: { kjr_view_singles: mode, kjr_card_images: { 'swsh7-215': BASE, 'zz-miss': { miss: iso(0) } } } });
     ctx.renderSingles();
@@ -468,8 +468,13 @@ test('art css: three looks in the art section, tokens only, the whale from the a
   // sizes: the thumbnail and the slab art take their own ratios, the frame variants are guarded the same way
   assert.match(css, /\.kjr-thumb\.kjr-art-ph:not\(\.kjr-art-loading\):not\(\.kjr-art-none\)::after\{inset:3px;border-radius:2px\}/);
   assert.match(css, /\.kjr-thumb\.kjr-art-none::after\{background-size:90% auto\}/);
-  assert.match(css, /\.kjr-slab-art\.kjr-art-ph:not\(\.kjr-art-loading\):not\(\.kjr-art-none\)::after\{inset:4px;border-radius:3px\}/);
-  assert.match(css, /\.kjr-slab-art\.kjr-art-none::after\{background-size:72% auto\}/);
+  // v4.4: the slab's recess is a dark mat in both themes, its sizes are in cqw of the slab (the slab is a size container), and its whale is not darkened in the light theme
+  assert.match(css, /\.kjr-slab-art\.kjr-art-ph:not\(\.kjr-art-loading\):not\(\.kjr-art-none\)::after\{inset:3cqw;border-color:color-mix\(in srgb,var\(--grader-fg-light\) 16%,transparent\);border-radius:1cqw\}/);
+  assert.match(css, /\.kjr-slab-art\.kjr-art-none::after\{background-size:60% auto\}/);
+  assert.match(css, /html\.light \.kjr-slab-art\.kjr-art-none::after\{opacity:0\.3;filter:none\}/);
+  // v4.4: the language tag is drawn from data-tag by a ::before, the whale rises to make room, the sizes are variables each art sets for itself
+  assert.match(block, /\.kjr-art-lang::after\{background-position:50% 36%\}/);
+  assert.match(block, /\.kjr-art-lang::before\{content:attr\(data-tag\);position:absolute;left:0;right:0;top:var\(--kjr-lt-top,66%\);[^}]*font-size:var\(--kjr-lt-fs,12px\)[^}]*\}/);
 });
 
 test('art css: reduced motion gives a static loading surface and no fade, and the phone override comes after the base thumbnail rule', () => {
@@ -514,5 +519,5 @@ test('art states: the markup the states draw is escaped, a hostile card id canno
   const html = ctx.kjrArtSlot({ state: 'need', key: 'x"><b>', tcg: 'x"><b>', lang: 'e"n' }, 't', 'kjr-thumb');
   assert.ok(!html.includes('<b>'));
   assert.match(html, /data-ik="x&quot;&gt;&lt;b&gt;"/);
-  assert.equal(plain(ctx.kjrArtState(single({ tcgdexId: '' }), 'singles')).state, 'none');
+  assert.equal(plain(ctx.kjrArtState(single({ tcgdexId: '', name: 'Pikachu Promo' }), 'singles')).state, 'none');
 });

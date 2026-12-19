@@ -77,6 +77,12 @@ button,input,select,textarea{font-family:inherit;font-variant-numeric:inherit}
   --grader-fg-light:#FFFFFF;--grader-fg-dark:#0B0B0E;
   --control-border:#34343D;
   --slab-case-top:#2C2C33;--slab-case-bot:#1B1B21;--slab-case-bd:#3A3A44;
+  /* Drawn slab frames (v4.4): the TAG and PSA cases and their labels. The labels, the holder, the paper and the ink are physical objects and read the same in
+     both themes, only the clear acrylic ring takes the theme (the glints on its edges). */
+  --slab-glass-edge:rgba(255,255,255,0.4);--slab-glass-a:rgba(255,255,255,0.22);--slab-glass-b:rgba(255,255,255,0.07);--slab-glass-hi:rgba(255,255,255,0.5);--slab-glass-lo:rgba(0,0,0,0.5);
+  --slab-holder-top:#4B4B53;--slab-holder-bot:#2A2A30;--slab-mat:#0D0D11;--slab-tag-black:#060608;
+  --slab-paper:#FBFBF8;--slab-ink:#17171C;--slab-psa-blue:#1D3C93;--slab-plate-top:#EDEDF0;--slab-plate-bot:#B4B5BE;
+  --font-slab:'Arial Narrow','Roboto Condensed','Liberation Sans Narrow',var(--font-sans);
 }
 html.light{
   /* Light gallery palette (redesign Step 1, v3.68): same violet accent family as dark, teal retired. */
@@ -123,6 +129,8 @@ html.light{
   /* Card art tokens (light): only the control border and the slab case change */
   --control-border:#CFCFD6;
   --slab-case-top:#FFFFFF;--slab-case-bot:#E8E8EC;--slab-case-bd:#C4C4CC;
+  /* Drawn slab frames (light): the ring's glints follow the page, a white edge on a pale ground needs a darker shade beside it. Labels and holders do not change. */
+  --slab-glass-edge:var(--slab-case-bd);--slab-glass-a:rgba(255,255,255,0.7);--slab-glass-b:rgba(255,255,255,0);--slab-glass-hi:rgba(255,255,255,1);--slab-glass-lo:rgba(0,0,0,0.26);
 }
 body{font-family:var(--font-sans);font-variant-numeric:tabular-nums;background:var(--bg);color:var(--text);min-height:100vh;font-size:14px;line-height:1.5;transition:background 0.2s,color 0.2s}
 /* Light-theme iOS standalone PWA: the status-bar clock/battery render dark on
@@ -1815,6 +1823,14 @@ html.dealer-preview-only #page-dealer{display:block!important}
    the slot. Light mode darkens it, the pastel strokes would vanish on a pale surface. */
 .kjr-art-none::after{content:"";position:absolute;inset:0;pointer-events:none;background:url("Assets/whale-icon-192.png") center/56% auto no-repeat;opacity:0.3}
 html.light .kjr-art-none::after{opacity:0.4;filter:brightness(0.55) saturate(1.4)}
+/* The language tag (v4.4): a row whose language has no art (Chinese, Indonesian, any code TCGdex does not cover) keeps the whale and carries its code under it,
+   drawn from data-tag (features.js, kjrArtLangTag). The whale rises to make room, the code sits centred under it in the mono face. The tile, the inspector and
+   the slab set their own size and height below and further down (--kjr-lt-fs, --kjr-lt-top), the list thumbnail gets a tiny corner tag instead. The words
+   ("No image, Chinese cards are not covered") are the slot's aria-label and title, so the code is never the only signal. */
+.kjr-art-lang::after{background-position:50% 36%}
+.kjr-art-lang::before{content:attr(data-tag);position:absolute;left:0;right:0;top:var(--kjr-lt-top,66%);z-index:1;text-align:center;font-family:var(--font-mono);font-size:var(--kjr-lt-fs,12px);font-weight:500;line-height:1;letter-spacing:0.1em;color:var(--text2);pointer-events:none}
+.kjr-tile-art.kjr-art-lang{--kjr-lt-fs:13px}
+.kjr-insp-art.kjr-art-lang{--kjr-lt-fs:16px}
 
 /* List view: the thumbnail lives inside the name cell, there is no extra column */
 .kjr-name-cell{display:flex;align-items:center;gap:10px;min-width:0}
@@ -1825,9 +1841,21 @@ html.light .kjr-art-none::after{opacity:0.4;filter:brightness(0.55) saturate(1.4
 .kjr-thumb.kjr-art-ph:not(.kjr-art-loading):not(.kjr-art-none)::after{inset:3px;border-radius:2px}
 /* A 28px thumbnail needs most of its width for the whale to read at all */
 .kjr-thumb.kjr-art-none::after{background-size:90% auto}
-/* Slab thumbnails carry a 4px grader bar along the top edge */
-.kjr-thumb-slab::before{content:"";position:absolute;left:0;right:0;top:0;height:4px;z-index:1;background:var(--kjr-gc,var(--text3))}
-.kjr-thumb-slab.kjr-g-tag::before{box-shadow:0 0 0 1px rgba(11,11,14,0.7)}
+/* A tagged thumbnail has no room to lift the whale, so the code is a tiny corner tag, bottom right, on the page colour so it reads over the whale */
+.kjr-thumb.kjr-art-lang::after{background-position:50% 50%}
+.kjr-thumb.kjr-art-lang::before{left:auto;right:1px;top:auto;bottom:1px;padding:1px 2px;border-radius:2px;background:var(--bg);font-size:5px;letter-spacing:0;color:var(--text2)}
+/* Slab thumbnails (v4.4): a mini label strip along the top edge in the grader's look and the card below it. TAG is black with a thin white rule, PSA is white with a red
+   edge (the label colours the drawn slab uses), every other grader keeps its colour. The strip is 7px (5px on a phone) and the card takes the rest. On a tagged
+   slab the language code sits at the strip's right end. */
+.kjr-thumb-slab{padding-top:7px}
+.kjr-thumb-slab::before{content:"";position:absolute;left:0;right:0;top:0;height:7px;z-index:1;background:var(--kjr-gc,var(--text3))}
+.kjr-thumb-slab.kjr-g-tag::before{background:var(--slab-tag-black);box-shadow:inset 0 0 0 1px var(--kjr-gc)}
+.kjr-thumb-slab.kjr-g-psa::before{background:var(--slab-paper);box-shadow:inset 0 0 0 1px var(--kjr-gc)}
+.kjr-thumb-slab.kjr-art-none::after{inset:7px 0 0 0}
+.kjr-thumb-slab.kjr-art-ph:not(.kjr-art-loading):not(.kjr-art-none)::after{inset:10px 3px 3px}
+.kjr-thumb-slab.kjr-art-lang::before{content:attr(data-tag);top:0;right:0;bottom:auto;left:0;padding:0 2px 0 0;border-radius:0;background:var(--kjr-gc,var(--text3));line-height:7px;text-align:right;font-weight:700;color:var(--kjr-gfg,var(--bg))}
+.kjr-thumb-slab.kjr-g-tag.kjr-art-lang::before{background:var(--slab-tag-black);color:var(--kjr-gc)}
+.kjr-thumb-slab.kjr-g-psa.kjr-art-lang::before{background:var(--slab-paper);color:var(--slab-ink)}
 /* Room for the 39px thumbnail without growing the row past about 52px */
 #page-inventory td[data-col-key="name"],#page-slabs td[data-col-key="name"]{padding-top:6px;padding-bottom:6px}
 
@@ -1873,15 +1901,55 @@ html.light .kjr-art-none::after{opacity:0.4;filter:brightness(0.55) saturate(1.4
 .kjr-tile.is-sold .kjr-tile-art,.kjr-tile.is-sold .kjr-slab{opacity:0.55}
 .kjr-tile.is-sold .kjr-tile-name,.kjr-tile.is-sold .kjr-tile-price{color:var(--text2)}
 
-/* Drawn slab: grey case, grader-coloured label bar (grader left, grade right), art inset below */
-.kjr-slab{position:relative;display:flex;flex-direction:column;gap:5px;width:62%;aspect-ratio:0.62;padding:5px;border-radius:9px;border:1px solid var(--slab-case-bd);background:linear-gradient(180deg,var(--slab-case-top),var(--slab-case-bot));box-shadow:var(--shadow-lg);transition:transform 0.16s ease-out}
-.kjr-slab::after{content:"";position:absolute;inset:0;border-radius:inherit;background:linear-gradient(115deg,rgba(255,255,255,0) 35%,rgba(255,255,255,0.10) 48%,rgba(255,255,255,0) 60%);pointer-events:none}
-.kjr-slab-label{flex:none;display:flex;align-items:center;justify-content:space-between;gap:4px;height:16%;padding:0 7px;border-radius:4px;background:var(--kjr-gc,var(--text3));color:var(--kjr-gfg,var(--bg));font-size:10px;font-weight:700;letter-spacing:0.06em;white-space:nowrap;overflow:hidden}
-.kjr-slab-label>span:last-child{font-size:13px;letter-spacing:0}
-.kjr-slab-label.kjr-g-tag{box-shadow:inset 0 0 0 1px rgba(11,11,14,0.6)}
-.kjr-slab-art{flex:1 1 0;min-height:0;border-radius:4px}
-.kjr-slab-art.kjr-art-ph:not(.kjr-art-loading):not(.kjr-art-none)::after{inset:4px;border-radius:3px}
-.kjr-slab-art.kjr-art-none::after{background-size:72% auto}
+/* ── Drawn slabs (v4.4) ──
+   A clear acrylic case (.kjr-slab, the ring), a dark holder inside it (.kjr-slab-in), then the label and the card's recess. features.js (kjrSlabArtHtml) draws it, with no
+   pictures. The case is a size container, so every length inside it is in cqw, one hundredth of the slab's own width, and the whole drawing scales as one piece in the
+   grid tile, the Overview and the inspector (the slab's own width is set by its stage, below and in the inspector section). TAG and PSA each have a label of their
+   own (black with a thin white rule and a QR block, white with a red edge and a barcode), every other grader has a neutral one. Labels, holder, paper and ink are the
+   --slab-* tokens and read the same in both themes, only the ring takes the theme. */
+.kjr-slab{position:relative;display:flex;container-type:inline-size;width:62%;aspect-ratio:0.62;border-radius:4% / 2.5%;border:1px solid var(--slab-glass-edge);background:linear-gradient(150deg,var(--slab-glass-a),var(--slab-glass-b)),linear-gradient(150deg,var(--slab-case-top),var(--slab-case-bot));box-shadow:inset 1px 1px 0 var(--slab-glass-hi),inset -1px -1px 0 var(--slab-glass-lo),var(--shadow-lg);transition:transform 0.16s ease-out}
+.kjr-slab::after{content:"";position:absolute;inset:0;border-radius:inherit;background:linear-gradient(115deg,transparent 35%,color-mix(in srgb,var(--grader-fg-light) 10%,transparent) 48%,transparent 60%);pointer-events:none}
+.kjr-slab-in{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:2.2cqw;margin:3.4cqw;padding:3.2cqw;border-radius:2cqw;background:linear-gradient(180deg,var(--slab-holder-top),var(--slab-holder-bot));box-shadow:0 0 0 1px var(--slab-glass-hi),0 0 0 1.5cqw color-mix(in srgb,var(--slab-glass-hi) 24%,transparent)}
+.kjr-slab-tag .kjr-slab-in{background:var(--slab-tag-black)}
+/* The label: a grid whose columns each grader sets below. Text is in cqw too, so it scales with the slab, and cut with an ellipsis rather than ever wrapping. */
+.kjr-slab-label{position:relative;flex:none;display:grid;align-items:center;column-gap:2cqw;min-width:0;height:32cqw;padding:2.4cqw 2.8cqw;border-radius:1.2cqw;font-size:5.2cqw;font-weight:600;line-height:1.18;white-space:nowrap}
+.kjr-sl-lines{display:flex;flex-direction:column;min-width:0}
+.kjr-sl-lines>span{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.kjr-sl-grade{display:flex;flex-direction:column;align-items:flex-end;min-width:0}
+.kjr-sl-num{font-size:2.9em;font-weight:700;line-height:1}
+.kjr-sl-word{font-size:0.78em}
+/* TAG: black, a thin white rule inset from the edge, the white TAG plate across the rule at the top centre, the QR block with the cert set vertically, the grade right */
+.kjr-slab-label.kjr-g-tag{grid-template-columns:minmax(0,1fr) auto auto;padding:5.4cqw 3cqw 2.8cqw;background:var(--slab-tag-black);color:var(--kjr-gc)}
+.kjr-slab-label.kjr-g-tag::before{content:"";position:absolute;inset:1.5cqw;border:max(0.5px,0.5cqw) solid var(--kjr-gc);border-radius:0.6cqw;pointer-events:none}
+.kjr-g-tag .kjr-sl-mark{position:absolute;left:50%;top:-1.3cqw;transform:translateX(-50%);padding:0.9cqw 2cqw;border-radius:0.6cqw;background:var(--kjr-gc);color:var(--kjr-gfg);font-size:3.9cqw;font-weight:800;letter-spacing:0.14em;line-height:1;box-shadow:0 0 0 0.6cqw var(--slab-tag-black)}
+.kjr-g-tag .kjr-sl-qr{display:flex;align-items:center;gap:0.8cqw}
+.kjr-g-tag .kjr-sl-lines{font-size:0.94em}
+.kjr-g-tag .kjr-sl-num{font-size:2.5em}
+.kjr-g-tag .kjr-sl-word{font-size:0.68em}
+.kjr-sl-qrc{flex:none;box-sizing:content-box;width:10.5cqw;height:10.5cqw;padding:0.8cqw;border-radius:0.5cqw;background:var(--kjr-gc);fill:var(--kjr-gfg)}
+.kjr-g-tag .kjr-sl-cert{max-height:16cqw;overflow:hidden;writing-mode:vertical-rl;transform:rotate(180deg);font-family:var(--font-mono);font-size:2.7cqw;font-weight:500;letter-spacing:0.06em;text-overflow:ellipsis}
+/* PSA: white paper, a red edge, condensed dark caps. The set, name and variant left, the #number, the word and the numeral right, a foot row of barcode, PSA plate and cert */
+.kjr-slab-label.kjr-g-psa{grid-template-columns:minmax(0,1fr) auto;grid-template-rows:minmax(0,1fr) auto;height:34cqw;padding:2.4cqw 2.8cqw 2cqw;border:0.9cqw solid var(--kjr-gc);background:var(--slab-paper);color:var(--slab-ink);font-family:var(--font-slab);font-weight:700}
+.kjr-g-psa .kjr-sl-lines,.kjr-g-psa .kjr-sl-grade{align-self:start}
+.kjr-g-psa .kjr-sl-num{font-size:2.2em}
+.kjr-g-psa .kjr-sl-foot{grid-column:1/-1;display:grid;grid-template-columns:1fr auto 1fr;align-items:end;column-gap:2cqw;height:5.4cqw}
+.kjr-sl-bar{justify-self:start;width:17cqw;height:4.4cqw;fill:var(--slab-ink)}
+.kjr-g-psa .kjr-sl-mark{justify-self:center;align-self:end;margin-bottom:-2.8cqw;padding:0.9cqw 3.2cqw 1.1cqw;border-radius:0.6cqw;background:linear-gradient(180deg,var(--slab-plate-top),var(--slab-plate-bot));box-shadow:inset 0 -0.5cqw 0 var(--kjr-gc);color:var(--slab-psa-blue);font-family:var(--font-sans);font-size:4.8cqw;font-weight:800;font-style:italic;letter-spacing:0.04em;line-height:1}
+.kjr-g-psa .kjr-sl-cert{justify-self:end;font-family:var(--font-mono);font-size:3.6cqw;font-weight:500}
+/* Neutral (CGC, BGS, SGC, ACE and a bare grade): white paper with an edge in the grader colour, the grader's name left in bold, the grade right */
+.kjr-slab-label.kjr-g-cgc,.kjr-slab-label.kjr-g-bgs,.kjr-slab-label.kjr-g-other{grid-template-columns:minmax(0,1fr) auto;border:0.7cqw solid var(--kjr-gc);background:var(--slab-paper);color:var(--slab-ink)}
+.kjr-sl-gname{font-weight:800;letter-spacing:0.08em}
+/* The card's recess: a dark mat, the card contained in it so its edges are never cut. A placeholder in it keeps the dimmed whale (the whale is pale, so the light theme's
+   darkening is switched off here, the mat is dark in both themes). */
+.kjr-slab-art{flex:1 1 0;min-height:0;border-radius:1.2cqw;background:var(--slab-mat)}
+.kjr-slab-art .kjr-card-img{object-fit:contain}
+.kjr-slab-art.kjr-art-loading{background:var(--slab-mat)}
+.kjr-slab-art.kjr-art-loading::after{background:linear-gradient(100deg,transparent 20%,color-mix(in srgb,var(--grader-fg-light) 9%,transparent) 50%,transparent 80%)}
+.kjr-slab-art.kjr-art-ph:not(.kjr-art-loading):not(.kjr-art-none)::after{inset:3cqw;border-color:color-mix(in srgb,var(--grader-fg-light) 16%,transparent);border-radius:1cqw}
+.kjr-slab-art.kjr-art-none::after{background-size:60% auto}
+html.light .kjr-slab-art.kjr-art-none::after{opacity:0.3;filter:none}
+.kjr-slab-art.kjr-art-lang{--kjr-lt-fs:7cqw;--kjr-lt-top:74%}
+.kjr-slab-art.kjr-art-lang::before{color:var(--slab-plate-bot)}
 
 @media(hover:hover){
   .kjr-tile:hover .kjr-tile-art,.kjr-tile:hover .kjr-slab{transform:translateY(-4px)}
@@ -1893,6 +1961,7 @@ html.light .kjr-art-none::after{opacity:0.4;filter:brightness(0.55) saturate(1.4
      The picture swaps in with no fade. */
   .kjr-card-img{transition:none}
   .kjr-art.kjr-art-loading{background:var(--bg4)}
+  .kjr-slab-art.kjr-art-loading{background:var(--slab-mat)}
   .kjr-art-loading::after{display:none}
 }
 
@@ -1901,6 +1970,13 @@ html.light .kjr-art-none::after{opacity:0.4;filter:brightness(0.55) saturate(1.4
   .kjr-name-cell{gap:6px}
   .kjr-thumb{width:20px;height:28px;border-radius:3px}
   .kjr-thumb.kjr-art-none::after{background-size:104% auto}
+  .kjr-thumb.kjr-art-lang::before{font-size:4px}
+  /* the mini label strip shrinks from 7px to 5px with the thumbnail */
+  .kjr-thumb-slab{padding-top:5px}
+  .kjr-thumb-slab::before{height:5px}
+  .kjr-thumb-slab.kjr-art-none::after{inset:5px 0 0 0}
+  .kjr-thumb-slab.kjr-art-ph:not(.kjr-art-loading):not(.kjr-art-none)::after{inset:7px 2px 2px}
+  .kjr-thumb-slab.kjr-art-lang::before{font-size:3.5px;line-height:5px}
   .kjr-name-set{display:none}
   .kjr-grid{grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:20px 12px}
   .kjr-tile-name{font-size:13px}
@@ -2252,7 +2328,7 @@ tr:hover .kjr-more,tr:focus-within .kjr-more,.kjr-more:focus-visible,.kjr-more[a
 .kjr-insp-art{position:absolute;inset:0;border-radius:inherit}
 .kjr-insp-sheen{position:absolute;inset:0;pointer-events:none;background:linear-gradient(115deg,transparent 30%,color-mix(in srgb,var(--accent2) 22%,transparent) 44%,color-mix(in srgb,var(--blue) 14%,transparent) 52%,transparent 64%)}
 .kjr-insp-slabwrap{display:flex;align-items:center;justify-content:center;width:100%;height:100%}
-.kjr-insp-stage .kjr-slab{width:46%}
+.kjr-insp-stage .kjr-slab{width:50%}
 .kjr-insp-stage.is-sold .kjr-insp-card,.kjr-insp-stage.is-sold .kjr-slab{opacity:0.55}
 
 /* Title, set line and chips */

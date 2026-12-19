@@ -153,17 +153,19 @@ test('art-ja: the late fill draws the image on the placeholder the row had, thro
 
 test('art-ja: a placeholder carries the row id for the lookup, escaped, and rendering never fetches', async () => {
   const hostile = 'x"><b>';
-  const app = await setup({ singles: [jp({ id: hostile }), jp({ id: 'j2', name: 'Umbreon Custom Card' }), jp({ id: 'j3', type: 'sealed', name: 'Charizard ex Box 6' }), jp({ id: 'j4', language: 'CN' }), jp({ id: 'j5', language: 'EN' })] });
+  const app = await setup({ singles: [jp({ id: hostile }), jp({ id: 'j2', name: 'Umbreon Custom Card' }), jp({ id: 'j3', type: 'sealed', name: 'Charizard ex Booster Box' }), jp({ id: 'j4', language: 'CN' }), jp({ id: 'j5', language: 'EN' }), jp({ id: 'j6', language: 'KR' })] });
   const rows = app.ctx.DB.singles;
   const html = app.ctx.kjrThumbHtml(rows[0], 'singles');
   assert.match(html, /^<span class="kjr-art kjr-thumb kjr-art-ph" data-sz="t" data-need="1" data-ik="single:x&quot;&gt;&lt;b&gt;" data-lg="ja" data-single="x&quot;&gt;&lt;b&gt;"><\/span>$/);
   assert.ok(!html.includes('<b>'), 'no raw tag from the id');
   assert.match(app.ctx.kjrTileHtml(rows[0], 'singles', false), /data-single="x&quot;&gt;&lt;b&gt;"/, 'tiles and the overview share the slot');
-  const none = (r) => assert.deepEqual(plain(app.ctx.kjrArtState(r, 'singles')), { state: 'none' }, r.id);
+  const none = (r, langTag) => assert.deepEqual(plain(app.ctx.kjrArtState(r, 'singles')), langTag ? { state: 'none', langTag } : { state: 'none' }, r.id); // v4.4: an uncovered language carries its code
   none(rows[1]); // no card number: nothing to resolve
-  none(rows[2]); // a sealed product has no card number to look up
-  none(rows[3]); // Chinese is out of scope
-  none(rows[4]); // English singles keep today's path, their id comes from the price lane
+  none(rows[2]); // a sealed product with no card number has nothing to look up (a sealed promo WITH a number is a card, v4.4, art-english.test.js)
+  none(rows[3], 'CN'); // Chinese is out of scope
+  // v4.4: an English single with a card number is looked up too, it used to wait for the price lane to give it an id
+  assert.deepEqual(plain(app.ctx.kjrArtState(rows[4], 'singles')), { state: 'need', key: 'single:j5', single: 'j5', lang: 'en' }, 'j5');
+  none(rows[5], 'KR'); // Korean (and Indonesian) singles stay placeholders, TCGdex has no catalogue for them and an English id would be a guess
   // list and grid render without one request
   for (const mode of ['list', 'grid']) {
     app.localStorage.setItem('kjr_view_singles', mode);

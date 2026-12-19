@@ -718,7 +718,7 @@ test('thumbnails: every render of the results hands its art slots to the observe
     singles: [
       single({ id: 'u1', name: 'Umbreon VMAX 215/203', tcgdexId: 'swsh7-215', notes: 'art' }),  // a lookup finds it
       single({ id: 'r1', name: 'Rayquaza VMAX 218/203', tcgdexId: 'swsh7-218', notes: 'art' }), // a lookup fails
-      single({ id: 'm1', name: 'Mew 8', tcgdexId: '', notes: 'art' }),                         // no id: the whale at once, nothing to look up
+      single({ id: 'm1', name: 'Mew Promo', tcgdexId: '', notes: 'art' }),                     // no id and no card number: the whale at once, nothing to look up (a numbered English single is looked up since v4.4)
     ],
     slabs: [],
   });

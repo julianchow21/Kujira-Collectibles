@@ -124,7 +124,9 @@ test('card-art: corrupt or non-object stored maps are ignored', async () => {
 // ── what a row shows ─────────────────────────────────────────────────────────────────────────
 test('card-art: kjrArtState covers hit, need and none for singles and slabs, and never guesses', async () => {
   const { ctx } = await loadApp();
-  assert.equal(ctx.kjrArtState(single({ tcgdexId: '' }), 'singles').state, 'none', 'no id, no art, no lookup');
+  assert.equal(ctx.kjrArtState(single({ tcgdexId: '', name: 'Pikachu Promo' }), 'singles').state, 'none', 'no id and no card number in the name: no art, no lookup');
+  // v4.4: an English single with a card number and no id is looked up too (it used to wait for the price lane to give it an id)
+  assert.deepEqual(plain(ctx.kjrArtState(single({ id: 'e1', tcgdexId: '' }), 'singles')), { state: 'need', key: 'single:e1', single: 'e1', lang: 'en' });
   assert.equal(ctx.kjrArtState(single({ tcgdexId: 'swsh7-215' }), 'singles').state, 'need');
   ctx.kjrRememberCardImage('swsh7-215', BASE, 'en');
   assert.equal(ctx.kjrArtState(single({ tcgdexId: 'swsh7-215' }), 'singles').state, 'hit');
@@ -883,22 +885,35 @@ test('card-art: a tile reads as name, set, value with a signed arrow percentage,
   assert.match(gain, /aria-label="Umbreon VMAX"/, 'an available tile is named by the card name alone');
 });
 
-test('card-art: drawn slabs take the grader colour, show grader left and grade right, and leave the badge alone', async () => {
+test('card-art: drawn slabs take the grader label, print the grader and the grade from the row, and leave the badge alone', async () => {
   const { ctx } = await loadApp();
+  // v4.4: TAG and PSA have labels of their own (plate, numeral, word), every other grader a neutral one with the grader's name in bold. The numeral is the
+  // grade alone, a pristine ten says PRISTINE in the word under it, and a row naming no grader prints no grader line instead of a "?" (slab-frames.test.js has the rest)
   const cases = [
-    [{ grader: 'PSA', grade: '10' }, 'psa', 'PSA', '10'],
-    [{ grader: 'cgc', grade: '9.5' }, 'cgc', 'CGC', '9.5'],
-    [{ grader: 'BGS', grade: '9.5' }, 'bgs', 'BGS', '9.5'],
-    [{ grader: 'TAG', grade: '10' }, 'tag', 'TAG', '10'],
-    [{ grader: 'TAG', grade: '10 Pristine' }, 'tag', 'TAG', '10 ★'],
-    [{ grader: 'SGC', grade: '9' }, 'other', 'SGC', '9'],
-    [{ grader: 'PSA 8', grade: '' }, 'psa', 'PSA', '8'],
-    [{ grader: '', grade: '' }, 'other', '?', '?'],
+    [{ grader: 'PSA', grade: '10' }, 'psa', 'PSA', '10', 'GEM MT'],
+    [{ grader: 'cgc', grade: '9.5' }, 'cgc', 'CGC', '9.5', 'MINT+'],
+    [{ grader: 'BGS', grade: '9.5' }, 'bgs', 'BGS', '9.5', 'GEM MINT'],
+    [{ grader: 'TAG', grade: '10' }, 'tag', 'TAG', '10', 'GEM MINT'],
+    [{ grader: 'TAG', grade: '10 Pristine' }, 'tag', 'TAG', '10', 'PRISTINE'],
+    [{ grader: 'SGC', grade: '9' }, 'other', 'SGC', '9', 'MINT'],
+    [{ grader: 'PSA 8', grade: '' }, 'psa', 'PSA', '8', 'NM-MT'],
+    [{ grader: '', grade: '' }, 'other', '', '?', ''],
   ];
-  for (const [fields, key, grader, grade] of cases) {
+  for (const [fields, key, grader, grade, word] of cases) {
     const html = ctx.kjrSlabArtHtml(slab(fields), 'tile');
-    assert.match(html, new RegExp('<span class="kjr-slab-label kjr-g-' + key + '"><span>' + grader.replace('?', '\\?') + '</span><span>' + grade.replace('?', '\\?') + '</span></span>'), JSON.stringify(fields));
-    assert.match(html, /<span class="kjr-slab" aria-hidden="true">/, 'the drawing is decorative, the tile text carries the grade');
+    const where = JSON.stringify(fields);
+    assert.match(html, new RegExp('<span class="kjr-slab-label kjr-g-' + key + '">'), where);
+    assert.match(html, new RegExp('<span class="kjr-sl-num">' + grade.replace(/[?.]/g, '\\$&') + '</span>'), where);
+    if (word) assert.match(html, new RegExp('<span class="kjr-sl-word">' + word.replace(/[+]/g, '\\$&') + '</span>'), where);
+    else assert.doesNotMatch(html, /kjr-sl-word/, where);
+    if (key === 'psa' || key === 'tag') {
+      assert.match(html, new RegExp('<span class="kjr-sl-mark">' + grader + '</span>'), where + ': the ' + grader + ' plate');
+    } else if (grader) {
+      assert.match(html, new RegExp('<span class="kjr-sl-gname">' + grader + '</span>'), where);
+    } else {
+      assert.doesNotMatch(html, /kjr-sl-gname/, where + ': no grader, no grader line');
+    }
+    assert.match(html, new RegExp('<span class="kjr-slab kjr-slab-' + key + '" aria-hidden="true"><span class="kjr-slab-in">'), 'the drawing is decorative, the tile text carries the grade');
     assert.match(html, /kjr-slab-art/);
   }
   const thumb = ctx.kjrSlabArtHtml(slab({ grader: 'BGS', grade: '9.5' }), 'thumb');

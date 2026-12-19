@@ -251,7 +251,7 @@ test('content: a slab shows grader, grade and cert in mono, Listed when it has n
   assert.match(psa, /<dt>Bought<\/dt><dd>3 Jul 2026<\/dd>/, 'datePurchased wins when a slab row has one');
   assert.doesNotMatch(psa, /<dt>Listed<\/dt>/);
   assert.match(psa, /<dt>Cert<\/dt><dd><span class="kjr-insp-mono">12345678<\/span><\/dd>/);
-  assert.match(psa, /<span class="kjr-slab" aria-hidden="true"><span class="kjr-slab-label kjr-g-psa">/, 'the drawn slab, scaled up');
+  assert.match(psa, /<span class="kjr-slab kjr-slab-psa" aria-hidden="true"><span class="kjr-slab-in"><span class="kjr-slab-label kjr-g-psa">/, 'the drawn slab, scaled up (v4.4: the case, the holder, then the PSA label)');
   assert.doesNotMatch(psa, /kjr-insp-card/, 'no single-card art on a slab');
   const listed = ctx.kjrInspectHtml('slabs', slab({ datePurchased: undefined, dateListed: '5 Jul 2026' }), { now: NOW });
   assert.match(listed, /<dt>Listed<\/dt><dd>5 Jul 2026<\/dd>/, 'no purchase date: Listed plus dateListed');
@@ -381,13 +381,19 @@ test('art: a single shows the high image, the whale for no id, a miss or a faile
   assert.match(ctx.kjrImgTag(BASE, 'h'), /src="[^"]*\/high\.webp" width="245" height="337"/);
   assert.match(ctx.kjrImgTag(BASE, 'c'), /src="[^"]*\/low\.webp" width="245" height="337"/);
   assert.match(ctx.kjrImgTag(BASE, 't'), /src="[^"]*\/low\.webp" width="28" height="39"/);
-  // no id, and a fresh miss: the whale, nothing for a lookup to do. A Japanese single is the exception (v3.80): with a
-  // card number in its name a lookup can find its card by the Japanese name, so its placeholder carries the row id for that lookup,
-  // and without a number (or in another non-English language) it is the whale again
-  assert.match(art({ tcgdexId: '' }), /<span class="kjr-art kjr-insp-art kjr-art-ph kjr-art-none" data-sz="h" role="img" aria-label="No image yet" title="No image yet"><\/span>/);
+  // no id, and a fresh miss: the whale, nothing for a lookup to do. A single with a card number in its name is the exception, Japanese
+  // (v3.80) and English (v4.4): a lookup can find its card, so its placeholder carries the row id for that lookup. Without a number (or in
+  // another language, Chinese and Korean included) it is the whale again
+  const whale = /<span class="kjr-art kjr-insp-art kjr-art-ph kjr-art-none" data-sz="h" role="img" aria-label="No image yet" title="No image yet"><\/span>/;
+  assert.match(art({ tcgdexId: '' }), /<span class="kjr-art kjr-insp-art kjr-art-ph" data-sz="h" data-need="1" data-ik="single:u" data-lg="en" data-single="u"><\/span>/);
+  assert.match(art({ tcgdexId: '', name: 'Umbreon Custom Card' }), whale);
+  // v4.4: a row whose language is not covered carries its code under the whale, and the name says why
+  const tagged = (code, words) => new RegExp('<span class="kjr-art kjr-insp-art kjr-art-ph kjr-art-none kjr-art-lang" data-sz="h" data-tag="' + code + '" role="img" aria-label="' + words + '" title="' + words + '"><\\/span>');
+  assert.match(art({ tcgdexId: '', language: 'KR' }), tagged('KR', 'No image, KR cards are not covered'));
   assert.match(art({ tcgdexId: '', language: 'JP' }), /<span class="kjr-art kjr-insp-art kjr-art-ph" data-sz="h" data-need="1" data-ik="single:u" data-lg="ja" data-single="u"><\/span>/);
   assert.match(art({ tcgdexId: '', language: 'JP', name: 'Umbreon Custom Card' }), /kjr-art-ph kjr-art-none" data-sz="h" role="img" aria-label="No image yet" title="No image yet"><\/span>/);
-  assert.match(art({ tcgdexId: '', language: 'CN' }), /kjr-art-ph kjr-art-none" data-sz="h" role="img" aria-label="No image yet" title="No image yet"><\/span>/);
+  assert.match(art({ tcgdexId: '', language: 'CN' }), tagged('CN', 'No image, Chinese cards are not covered'));
+  assert.match(art({ tcgdexId: '', language: 'ID' }), tagged('ID', 'No image, Indonesian cards are not covered'));
   ctx.kjrRememberCardImageMiss('swsh7-218', 'en');
   assert.match(art({ tcgdexId: 'swsh7-218' }), /kjr-art-ph kjr-art-none" data-sz="h" role="img" aria-label="No image yet" title="No image yet"><\/span>/);
   // a high image that failed to load falls back to the small one, and when that fails too it is the placeholder

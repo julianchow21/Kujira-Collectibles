@@ -8035,9 +8035,10 @@ function parseSmartLine(raw) {
   }
 
   // ── Qty  x3 or 3x ────────────────────────────────────────────
-  const qtyM = s.match(/\b(\d+)\s*x\b|\bx\s*(\d+)\b/i);
-  const qtyTyped = qtyM ? String(qtyM[1] || qtyM[2]) : ''; // the digits as typed, for the over-limit message below (a huge one parses to Infinity)
-  if (qtyM) { result.qty = parseInt(qtyM[1]||qtyM[2]); s = s.replace(qtyM[0], '').trim(); }
+  // "x3" / "x 3" wins over "3x" / "3 x": in "Pikachu 25 x 3" the 25 is the card number and 3 the quantity (v4.7, it used to save 25 rows of "Pikachu 3").
+  const qtyM = s.match(/\bx\s*(\d+)\b/i) || s.match(/\b(\d+)\s*x\b/i);
+  const qtyTyped = qtyM ? String(qtyM[1]) : ''; // the digits as typed, for the over-limit message below (a huge one parses to Infinity)
+  if (qtyM) { result.qty = parseInt(qtyM[1]); s = s.replace(qtyM[0], '').trim(); }
 
   // ── Price  →  always costPrice ───────────────────────────────
   // Per product spec: every $ amount entered via Quick Entry / Smart Add

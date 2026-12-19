@@ -441,17 +441,22 @@ test('slab css: the new tokens are in the theme blocks, the glints change with t
 });
 
 // ── the build ───────────────────────────────────────────────────────────────────────────────────────────────────────────────
-test('version: the build is v4.5 (19 Dec), and the page, the worker and the pin file agree', () => {
-  assert.equal(V.BADGE, 'v4.5 (19 Dec)');
-  assert.equal(V.CACHE, 'kujira-v108');
-  assert.equal(V.RELEASE, 'kujira-collectibles@4.5');
+// Reads the build from tests/version.js (v4.6), so a ship edits that one file and not this test. navigation.test.js and sw-update.test.js pin the page and the
+// worker each once, this one checks the page, the worker and the pin file agree with each other, and that no app asset still carries an earlier build.
+test('version: the page, the worker and the pin file agree on the build', () => {
+  assert.equal(V.BADGE, 'v' + V.VERSION + ' (' + V.BADGE_DATE + ')');
+  assert.equal(V.RELEASE, 'kujira-collectibles@' + V.VERSION);
   const html = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
   const sw = fs.readFileSync(path.join(ROOT, 'sw.js'), 'utf8');
-  assert.match(html, /id="app-ver"[^>]*>v4\.5 \(19 Dec\)</);
-  assert.ok(html.includes("release: 'kujira-collectibles@4.5'") || html.includes('kujira-collectibles@4.5'), 'the Sentry release');
-  for (const a of V.ASSETS) assert.ok(html.includes(a + '?v=4.5'), a + ' tag');
-  assert.doesNotMatch(html, /\?v=4\.4/, 'no stale tag');
-  assert.match(sw, /^const CACHE = 'kujira-v108';$/m);
-  for (const a of V.ASSETS) assert.ok(sw.includes("'./" + a + "?v=4.5'"), a + ' precached at 4.5');
-  assert.doesNotMatch(sw, /\?v=4\.4/);
+  assert.match(html, new RegExp('id="app-ver"[^>]*>' + V.escapeRegExp(V.BADGE) + '<'));
+  assert.ok(html.includes("release: '" + V.RELEASE + "'"), 'the Sentry release');
+  assert.match(sw, new RegExp("^const CACHE = '" + V.escapeRegExp(V.CACHE) + "';$", 'm'));
+  for (const a of V.ASSETS) {
+    assert.ok(html.includes(V.tag(a)), a + ' tag');
+    assert.ok(sw.includes("'./" + V.tag(a) + "'"), a + ' precached at ' + V.VERSION);
+    for (const [where, text] of [['index.html', html], ['sw.js', sw]]) {
+      const tags = text.match(new RegExp(V.escapeRegExp(a) + '\\?v=[0-9.]+', 'g')) || [];
+      assert.ok(tags.length > 0 && tags.every((t) => t === V.tag(a)), where + ' carries only ' + V.tag(a) + ' for ' + a + ', found: ' + tags.join(', '));
+    }
+  }
 });

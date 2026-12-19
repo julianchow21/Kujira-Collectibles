@@ -7721,14 +7721,15 @@ function openSmartAdd(mode) {
     } else {
       // Generic Smart Add (the original help text).
       helpEl.innerHTML =
-        '<strong style="color:var(--text)">Type or paste one item per line.</strong> The parser auto-detects slabs, sealed singles, and raw singles.<br>' +
+        '<strong style="color:var(--text)">Type or paste one item per line.</strong> The parser auto-detects slabs, sealed products, sealed singles, and raw singles.<br>' +
         '<strong style="color:var(--text)">Price = cost.</strong> Every <code style="color:var(--accent)">$X</code> you enter is the cost price (what you paid). Market price and Carousell asking price are set later on the row itself - not at entry time.<br>' +
         'Examples:<br>' +
         '<span style="color:var(--text3)">Eevee 173 EN NM $9</span> → raw single, cost S$9<br>' +
         '<span style="color:var(--text3)">Charmander 44 sealed EN $30</span> → sealed single, cost S$30<br>' +
         '<span style="color:var(--text3)">Eevee 173 TAG 10 cert L6786028 rank 10th $81</span> → slab, cost S$81<br>' +
         '<span style="color:var(--text3)">PSA 9 Bulbasaur 143 #119569490 $77</span> → slab, cost S$77<br>' +
-        '<strong style="color:var(--text)">Quantity:</strong> with <code style="color:var(--accent)">x3</code>, <code style="color:var(--accent)">$X</code> is the <em>total</em> paid, split across the units (<span style="color:var(--text3)">Pikachu V JP x3 $45</span> → S$15 each). <code style="color:var(--accent)">@X</code> or <code style="color:var(--accent)">$X each</code> is the price of one.<br>' +
+        '<span style="color:var(--text3)">Pitch Black ETB x2 $180</span> → 2 ETBs, S$90 each (ETB, Booster Box and Booster Pack lines save to their own tabs)<br>' +
+        '<strong style="color:var(--text)">Quantity:</strong> with <code style="color:var(--accent)">x3</code>, <code style="color:var(--accent)">$X</code> is the <em>total</em> paid, split across the units (<span style="color:var(--text3)">Pikachu V JP x3 $45</span> → S$15 each). <code style="color:var(--accent)">@X</code> or <code style="color:var(--accent)">$X each</code> is the price of one. One line takes up to 200 cards or ETBs, and up to 9999 boxes or packs.<br>' +
         'Supports: TAG/PSA/CGC grades, EN/JP/CN/ID languages, sealed keyword, qty (e.g. x3), cert numbers (#), ranks (1st/2nd…)';
     }
   }
@@ -7799,6 +7800,66 @@ function kjrQtyCostText(p, oneRow) {
   let text = sp.qty + ' × ' + money(oneRow ? kjrQtyCostUnit(sp) : sp.unit) + (sp.each ? ' each' : '');
   if (sp.bump) text += oneRow ? ' (rounded)' : ' (+1c on the first ' + (sp.bump > 1 ? sp.bump + ' rows' : 'row') + ')';
   return text + ' = ' + money(sp.total) + ' total';
+}
+
+// ── Where a typed line lands, how many it may make, and the sealed rows it saves (v4.6, 19/12/2026) ───────────────────────────────────────────
+// Quick Entry and Smart Add read the same parsed line, so the helpers below are the one place both decide the destination, the quantity limit and the sealed
+// rows. A line for an ETB, a Booster Box or a Booster Pack goes to that table. A card in its promo packaging ("Eevee 173 (Sealed)", "Mew ex 53 sealed") is
+// type 'sealed' but its targetTable is 'singles', so it stays a Singles row and is not one of the three.
+const KJR_ENTRY_TABLE_LABELS = Object.freeze({ singles: 'Singles', slabs: 'Slabs', etbs: 'ETBs', boosterBoxes: 'Booster Boxes', boosterPacks: 'Booster Packs' });
+function kjrIsSealedProductTable(table) { return table === 'etbs' || table === 'boosterBoxes' || table === 'boosterPacks'; }
+
+// The most one line may make. "x1000000" used to loop a million row creations from Quick Entry and Smart Add, while the Add Single form already stops at 9999
+// (validateFieldValue). A Booster Box or Pack line keeps its quantity on ONE row, so it takes the form's 9999. A Singles or ETB line makes ONE ROW PER UNIT, so
+// it takes 200. A line over its limit is an error in the parser (_error, the preview shows it, nothing saves for it, the other lines still do), never a clamp. A
+// slab line has no quantity, it saves one slab whatever it says, so it has no limit.
+const KJR_QTY_MAX_ONE_ROW = 9999;
+const KJR_QTY_MAX_ROWS = 200;
+function kjrQtyLimit(table) {
+  if (table === 'boosterBoxes' || table === 'boosterPacks') return KJR_QTY_MAX_ONE_ROW;
+  if (table === 'singles' || table === 'etbs') return KJR_QTY_MAX_ROWS;
+  return 0;
+}
+
+// The sealed-product rows one parsed line saves, [{ table, row }]: Quick Entry and Smart Add both build them here, so the two cannot drift apart. [] for any
+// line that is not an ETB, Booster Box or Booster Pack line. The quantity price rule (v4.5) decides the money:
+//  - ETBs: one row per unit, totalPrice that row's share of the typed price (kjrQtyCostAt), "x2 $180" is S$90 on each.
+//  - Booster Boxes and Packs: one row that keeps the quantity, totalPrice what was paid and unitPrice one unit of it (kjrQtyCostUnit), "x3 $15" is S$15 in all
+//    and S$5 each, "x3 @$5" is S$5 each and S$15 in all.
+function kjrSealedProductRows(parsed) {
+  const table = parsed && parsed.targetTable;
+  const qty = Math.max(1, parseInt(parsed && parsed.qty, 10) || 1);
+  if (table === 'etbs') {
+    const rows = [];
+    for (let q = 0; q < qty; q++) {
+      rows.push({ table, row: normalizeRecord('etbs', {
+        id: genId('etb'), product: parsed.name, status: 'In Stock',
+        totalPrice: kjrQtyCostAt(parsed.costSplit, q), marketPrice: parsed.marketPrice,
+        condition: 'Mint', language: parsed.language, date: parsed.date, notes: parsed.notes,
+      }) });
+    }
+    return rows;
+  }
+  if (table === 'boosterBoxes' || table === 'boosterPacks') {
+    return [{ table, row: normalizeRecord(table, {
+      id: genId(table === 'boosterBoxes' ? 'bb' : 'bp'), product: parsed.name,
+      status: table === 'boosterBoxes' ? 'Unopened Stock' : 'Sealed', qty,
+      unitPrice: kjrQtyCostUnit(parsed.costSplit), totalPrice: parsed.costSplit ? parsed.costSplit.total : '',
+      marketPrice: parsed.marketPrice, language: parsed.language, date: parsed.date, notes: parsed.notes,
+    }) }];
+  }
+  return [];
+}
+
+// One new row into its table: the same four steps wherever a row is made by typing (Quick Entry, Smart Add). Stamp its creation order, push it, queue it for
+// sync (markDirty) and pin it to the top of its tab until the next load.
+function kjrInsertNewRow(table, item) {
+  DB[table] = DB[table] || [];
+  kjrStampCreatedMetadata(item, table);
+  DB[table].push(item);
+  markDirty(table, item.id);
+  if (typeof _pinRecentlyAdded === 'function') _pinRecentlyAdded(table, item.id);
+  return item;
 }
 
 function parseSmartLine(raw) {
@@ -7918,7 +7979,15 @@ function parseSmartLine(raw) {
   // "Gothitelle 211 142641369 PSA 10" where the cert was silently left in
   // the name. Previously needed a manual edit after every PSA slab entry.
   let certM = s.match(/(?:#|cert\s+)([A-Z0-9]{4,14})/i);
-  if (!certM) certM = s.match(/\b([A-Z]\d{6,12})\b/i);
+  if (!certM) {
+    // v4.6: off a slab line, "x" and digits is a quantity ("x1000000"), not a cert. Taken for a cert it was dropped from the row and the line saved ONE row with
+    // no word said, and the quantity limit below never saw it. A slab line reads it as before.
+    const letterCertRx = /\b([A-Z]\d{6,12})\b/gi;
+    let lm;
+    while ((lm = letterCertRx.exec(s)) !== null) {
+      if (result.type === 'slab' || !/^x/i.test(lm[1])) { certM = lm; break; }
+    }
+  }
   if (!certM && (result.type === 'slab' || result.grader)) {
     certM = s.match(/\b(\d{7,10})\b/);
   }
@@ -7967,6 +8036,7 @@ function parseSmartLine(raw) {
 
   // ── Qty  x3 or 3x ────────────────────────────────────────────
   const qtyM = s.match(/\b(\d+)\s*x\b|\bx\s*(\d+)\b/i);
+  const qtyTyped = qtyM ? String(qtyM[1] || qtyM[2]) : ''; // the digits as typed, for the over-limit message below (a huge one parses to Infinity)
   if (qtyM) { result.qty = parseInt(qtyM[1]||qtyM[2]); s = s.replace(qtyM[0], '').trim(); }
 
   // ── Price  →  always costPrice ───────────────────────────────
@@ -8031,6 +8101,15 @@ function parseSmartLine(raw) {
   result.name = s || '(unnamed)';
   if (!result.name || result.name === '(unnamed)') result._error = 'Could not parse name';
 
+  // A quantity over the line's limit is an error (v4.6, kjrQtyLimit above): the preview shows it, nothing saves for the line, the other lines still do. An earlier
+  // error on the line (a bad date, no name) is the one shown, the quantity says its piece once that is fixed. _qtyOver holds the limit so Quick Entry can say so.
+  const qtyLimit = qtyTyped ? kjrQtyLimit(result.targetTable) : 0;
+  if (qtyLimit && result.qty > qtyLimit && !result._error) {
+    const digits = qtyTyped.replace(/^0+(?=\d)/, '');
+    result._error = 'Quantity ' + (digits.length > 9 ? digits.slice(0, 9) + '…' : digits) + ' is over the ' + qtyLimit + ' limit for one line';
+    result._qtyOver = qtyLimit;
+  }
+
   return result;
 }
 
@@ -8052,7 +8131,10 @@ function previewSmartAdd() {
 
   previewEl.style.display = 'block';
   const valid = smartAddParsed.filter(p => !p._error);
-  countEl.textContent = valid.length + ' item' + (valid.length !== 1 ? 's' : '') + ' ready to save';
+  const skipped = smartAddParsed.length - valid.length;
+  // A line with an error (v4.6: a quantity over its limit is one) is not saved, so the count says how many lines are left out.
+  countEl.textContent = valid.length + ' item' + (valid.length !== 1 ? 's' : '') + ' ready to save' +
+    (skipped ? ' · ' + skipped + ' line' + (skipped !== 1 ? 's' : '') + ' with an error will be skipped' : '');
   saveBtn.disabled = valid.length === 0;
 
   listEl.innerHTML = smartAddParsed.map((p, idx) => {
@@ -8064,20 +8146,27 @@ function previewSmartAdd() {
     }
     const typeLabel = p.type === 'slab' ? 'SLAB' : p.type === 'sealed' ? 'SEALED' : 'RAW';
     const typeCls   = p.type === 'slab' ? 'slab' : p.type === 'sealed' ? 'sealed' : 'raw';
+    // Where the line saves (v4.6). An ETB, Booster Box or Booster Pack line goes to its own tab, a sealed card in its packaging stays in Singles, and the
+    // arrow says which. Raw cards and slabs are named by their badge. A sealed product row has no condition and no set of its own (the set stays in the name).
+    const dest = p.targetTable || (p.type === 'slab' ? 'slabs' : 'singles');
+    const sealedProduct = kjrIsSealedProductTable(dest);
     let meta = [];
+    if (p.type === 'sealed') meta.push('→ ' + esc(KJR_ENTRY_TABLE_LABELS[dest] || 'Singles'));
     if (p.type === 'slab') {
       meta.push(esc(p.grader) + ' ' + esc(p.grade));
       if (p.certNo) meta.push('Cert: ' + esc(p.certNo));
       if (p.rank)   meta.push('Rank: ' + esc(p.rank));
     }
     meta.push(esc(p.language));
-    if (p.type !== 'slab') meta.push(esc(p.condition));
-    if (p.qty > 1) meta.push('Qty: ' + p.qty);
-    if (p.set) meta.push('Set: ' + esc(p.set));
+    if (p.type !== 'slab' && !sealedProduct) meta.push(esc(p.condition));
+    // A slab line saves ONE slab whatever quantity it carries, so it never says "Qty: 2". "1 slab" appears only when a quantity was typed, to say it was not used.
+    if (p.type === 'slab') { if (p.qty > 1) meta.push('1 slab'); }
+    else if (p.qty > 1) meta.push('Qty: ' + p.qty);
+    if (p.set && !sealedProduct) meta.push('Set: ' + esc(p.set));
     // Cost only - that's the entry-time field. Market & Carousell are
     // set later via the inline column editors on the Singles/Slabs tabs.
-    // A quantity above 1 shows the maths instead of the typed amount: "2 × S$90 = S$180 total" (v4.5, kjrQtyCostText).
-    const qtyCost = kjrQtyCostText(p);
+    // A quantity above 1 shows the maths instead of the typed amount: "2 × S$90 = S$180 total" (v4.5, kjrQtyCostText). A Booster Box or Pack keeps its quantity on one row (oneRow).
+    const qtyCost = kjrQtyCostText(p, dest === 'boosterBoxes' || dest === 'boosterPacks');
     if (qtyCost) meta.push('<strong style="color:var(--text)">Cost: ' + esc(qtyCost) + '</strong>');
     else if (p.costPrice !== '' && p.costPrice !== undefined) meta.push('<strong style="color:var(--text)">Cost: S$' + p.costPrice + '</strong>');
     // Heads-up if the user accidentally typed two $ amounts on one line.
@@ -8101,6 +8190,8 @@ function removeSmartItem(idx) {
 }
 
 function saveSmartAdd() {
+  // A line with an error (a bad date, no name, a quantity over its limit) never saves. With no line left there is nothing to write or to undo.
+  if (!smartAddParsed.some(p => !p._error)) return;
   let addedSingles = 0, addedSlabs = 0;
   // Capture each newly-added row so we can log a one-line summary per row
   // instead of a single "N cards via Smart Add" entry. Per-row entries
@@ -8108,9 +8199,17 @@ function saveSmartAdd() {
   // time when auditing the changelog months later.
   const addedSingleRecords = [];
   const addedSlabRecords   = [];
+  // ETB, Booster Box and Booster Pack lines save to their own tables (v4.6), as the same rows Quick Entry saves (kjrSealedProductRows). [{ table, item }]
+  // A card in its promo packaging ("Eevee 173 (Sealed)") is not one of them, its targetTable is 'singles' and it takes the Singles branch below.
+  const addedSealedRecords = [];
   snapshotForUndo();
   smartAddParsed.filter(p => !p._error).forEach(p => {
-    if (p.type === 'slab') {
+    if (kjrIsSealedProductTable(p.targetTable)) {
+      kjrSealedProductRows(p).forEach(({ table, row }) => {
+        kjrInsertNewRow(table, row);
+        addedSealedRecords.push({ table, item: row });
+      });
+    } else if (p.type === 'slab') {
       const item = {
         id: genId('sl'), name: p.name, type: 'slab',
         grader: p.grader, grade: p.grade, certNo: p.certNo, rank: p.rank,
@@ -8147,9 +8246,18 @@ function saveSmartAdd() {
   closeModal('modal-smart-add', true); // force: data is already saved, skip the unsaved-changes prompt
   renderSingles();
   renderSlabs();
+  // Units per sealed tab: an ETB row is one ETB, a Booster Box or Pack row holds its whole quantity.
+  const sealedUnits = table => addedSealedRecords.filter(rec => rec.table === table).reduce((n, rec) => n + (rec.item.qty || 1), 0);
+  const addedEtbs = sealedUnits('etbs'), addedBoxes = sealedUnits('boosterBoxes'), addedPacks = sealedUnits('boosterPacks');
+  if (addedEtbs)  renderEtbs();
+  if (addedBoxes) renderBoosterBoxes();
+  if (addedPacks && typeof renderBoosterPacks === 'function') renderBoosterPacks();
   const parts = [];
   if (addedSingles) parts.push(addedSingles + ' single' + (addedSingles !== 1 ? 's' : ''));
   if (addedSlabs)   parts.push(addedSlabs + ' slab' + (addedSlabs !== 1 ? 's' : ''));
+  if (addedEtbs)    parts.push(addedEtbs + ' ETB' + (addedEtbs !== 1 ? 's' : ''));
+  if (addedBoxes)   parts.push(addedBoxes + ' booster box' + (addedBoxes !== 1 ? 'es' : ''));
+  if (addedPacks)   parts.push(addedPacks + ' booster pack' + (addedPacks !== 1 ? 's' : ''));
   toast('Added ' + parts.join(' + ') + '!');
   // Emit one changelog row per added record so each item is independently
   // auditable. Add a "batch" summary line at the end so the changelog also
@@ -8157,8 +8265,11 @@ function saveSmartAdd() {
   const batchTag = ' · via Smart Add';
   addedSingleRecords.forEach(rec => clLog('add', 'singles', rec.name, _clSummary('singles', rec) + batchTag));
   addedSlabRecords  .forEach(rec => clLog('add', 'slabs',   rec.name, _clSummary('slabs',   rec) + batchTag));
-  if (addedSingles + addedSlabs > 1) {
-    clLog('add', '', 'Smart Add batch', addedSingles + ' single(s) + ' + addedSlabs + ' slab(s) in one batch');
+  addedSealedRecords.forEach(({ table, item }) => clLog('add', table, item.product, _clSummary(table, item) + batchTag));
+  if (addedSingles + addedSlabs + addedSealedRecords.length > 1) {
+    clLog('add', '', 'Smart Add batch', addedSingles + ' single(s) + ' + addedSlabs + ' slab(s)' +
+      (addedEtbs ? ' + ' + addedEtbs + ' ETB(s)' : '') + (addedBoxes ? ' + ' + addedBoxes + ' booster box(es)' : '') +
+      (addedPacks ? ' + ' + addedPacks + ' booster pack(s)' : '') + ' in one batch');
   }
   try {
     if (typeof kjrArtBackfillRows === 'function') {
@@ -8566,12 +8677,17 @@ function cmdAddPreview() {
   const el = document.getElementById('cmd-add-preview');
   if (!val) { el.innerHTML = ''; return; }
   const parsed = parseSmartLine(val);
+  if (parsed && parsed._qtyOver) {
+    // v4.6: a quantity over the line's limit says so, with the number, and Enter saves nothing
+    el.innerHTML = '<div class="cmd-empty" style="color:var(--red)">' + esc(parsed._error) + '</div>';
+    return;
+  }
   if (!parsed || parsed._error) {
     el.innerHTML = '<div class="cmd-empty">Could not parse - try: <em>Charizard ex 223 EN $108 cost $80</em></div>';
     return;
   }
   const targetTable = parsed.targetTable || (parsed.type === 'slab' ? 'slabs' : 'singles');
-  const targetLabels = { singles:'Singles', slabs:'Slabs', etbs:'ETBs', boosterBoxes:'Booster Boxes', boosterPacks:'Booster Packs' };
+  const targetLabels = KJR_ENTRY_TABLE_LABELS;
   const typeLabel = targetTable === 'slabs' ? 'SLAB' : targetTable === 'etbs' ? 'ETB' :
     targetTable === 'boosterBoxes' ? 'BOOSTER BOX' : targetTable === 'boosterPacks' ? 'BOOSTER PACK' :
     parsed.type === 'sealed' ? 'SEALED' : 'RAW';
@@ -8612,16 +8728,14 @@ async function cmdAddKey(e) {
     const val = document.getElementById('cmd-add-input').value.trim();
     if (!val) return;
     const parsed = parseSmartLine(val);
+    // v4.6: a quantity over the line's limit is told as it is and the line stays in the box to be fixed, nothing is saved
+    if (parsed && parsed._qtyOver) { toastError(parsed._error); return; }
     if (!parsed || parsed._error) { toast('Could not parse - check format'); return; }
     snapshotForUndo();
     const targetTable = parsed.targetTable || (parsed.type === 'slab' ? 'slabs' : 'singles');
     const addedRecords = [];
     const addRecord = (table, item) => {
-      DB[table] = DB[table] || [];
-      kjrStampCreatedMetadata(item, table);
-      DB[table].push(item);
-      markDirty(table, item.id);
-      if (typeof _pinRecentlyAdded === 'function') _pinRecentlyAdded(table, item.id);
+      kjrInsertNewRow(table, item);
       addedRecords.push({ table, item });
     };
 
@@ -8634,30 +8748,12 @@ async function cmdAddKey(e) {
         dateListed: parsed.dateListed, status: 'Available', notes: parsed.notes, priceHistory: [] });
       addRecord('slabs', slabItem);
       renderSlabs();
-    } else if (targetTable === 'etbs') {
-      const qty = Math.max(1, parseInt(parsed.qty)||1);
-      for (let q = 0; q < qty; q++) {
-        // One ETB per row, so a row's totalPrice is its own share of the typed price (v4.5, kjrQtyCostSplit): "x2 $180" is S$90 on each.
-        addRecord('etbs', normalizeRecord('etbs', {
-          id: genId('etb'), product: parsed.name, status: 'In Stock',
-          totalPrice: kjrQtyCostAt(parsed.costSplit, q), marketPrice: parsed.marketPrice,
-          condition: 'Mint', language: parsed.language, date: parsed.date, notes: parsed.notes,
-        }));
-      }
-      renderEtbs();
-    } else if (targetTable === 'boosterBoxes' || targetTable === 'boosterPacks') {
-      const qty = Math.max(1, parseInt(parsed.qty)||1);
-      // One row keeps the whole quantity (v4.5): Total Price is what was paid, Unit Price is one unit of it. "x3 $15" is S$15 in all and S$5 each,
-      // "x3 @$5" is S$5 each and S$15 in all.
-      const unitPrice = kjrQtyCostUnit(parsed.costSplit);
-      const totalPrice = parsed.costSplit ? parsed.costSplit.total : '';
-      addRecord(targetTable, normalizeRecord(targetTable, {
-        id: genId(targetTable === 'boosterBoxes' ? 'bb' : 'bp'), product: parsed.name,
-        status: targetTable === 'boosterBoxes' ? 'Unopened Stock' : 'Sealed', qty,
-        unitPrice, totalPrice, marketPrice: parsed.marketPrice, language: parsed.language,
-        date: parsed.date, notes: parsed.notes,
-      }));
-      if (targetTable === 'boosterBoxes') renderBoosterBoxes();
+    } else if (kjrIsSealedProductTable(targetTable)) {
+      // The rows come from kjrSealedProductRows, the same builder Smart Add saves with (v4.6): ETBs one row per unit with its share of the price (v4.5),
+      // a Booster Box or Pack one row that keeps the quantity.
+      kjrSealedProductRows(parsed).forEach(({ table, row }) => addRecord(table, row));
+      if (targetTable === 'etbs') renderEtbs();
+      else if (targetTable === 'boosterBoxes') renderBoosterBoxes();
       else if (typeof renderBoosterPacks === 'function') renderBoosterPacks();
     } else {
       const qty = Math.max(1, parseInt(parsed.qty)||1);

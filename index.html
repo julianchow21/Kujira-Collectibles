@@ -41,7 +41,7 @@
   Sentry.init({
     dsn: DSN,
     environment: 'production',
-    release: 'kujira-collectibles@4.4',
+    release: 'kujira-collectibles@4.5',
     // Sample 10 % of page loads for performance tracing - keeps quota low
     tracesSampleRate: 0.1,
     // Suppress noise that is not actionable. ResizeObserver warnings are pure
@@ -77,7 +77,7 @@
 <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js" integrity="sha384-/TQbtLCAerC3jgaim+N78RZSDYV7ryeoBCVqTuzRrFec2akfBkHS7ACQ3PQhvMVi" crossorigin="anonymous"></script>
 <!-- Geist is self-hosted (Assets/fonts, the @font-face rules sit at the top of styles.css). Only the sans is preloaded: it is on screen at first paint, Geist Mono is not. -->
 <link rel="preload" href="Assets/fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="styles.css?v=4.4">
+<link rel="stylesheet" href="styles.css?v=4.5">
 </head>
 <body>
 
@@ -276,7 +276,7 @@
       <span class="kjr-sync-dot" aria-hidden="true"></span>
       <span class="kjr-sync-text">
         <span class="kjr-sync-line1" id="sync-label">Not synced yet</span>
-        <span class="kjr-sync-line2"><span id="sync-ago"></span><span id="app-ver" title="Build version. Compare this on your local file vs the live site to see whether a deploy is pending.">v4.4 (15 Dec)</span></span>
+        <span class="kjr-sync-line2"><span id="sync-ago"></span><span id="app-ver" title="Build version. Compare this on your local file vs the live site to see whether a deploy is pending.">v4.5 (19 Dec)</span></span>
       </span>
     </button>
     <span class="sr-only" id="sync-live" role="status"></span>
@@ -1424,6 +1424,7 @@
       <div class="cmd-hint">
         <span>Singles: <kbd class="cmd-kbd">Name Lang $price cost $X</kbd></span>
         <span>Slabs: <kbd class="cmd-kbd">PSA/TAG/CGC grade Name #cert $price</kbd></span>
+        <span>Qty: <kbd class="cmd-kbd">x2 $180</kbd> is the total, <kbd class="cmd-kbd">x2 @$90</kbd> is each</span>
       </div>
     </div>
     <div id="cmd-sell-panel" style="display:none">
@@ -1472,6 +1473,7 @@
         <span style="color:var(--text3)">Charmander 44 sealed EN $30</span> → sealed single, cost S$30<br>
         <span style="color:var(--text3)">Eevee 173 TAG 10 cert L6786028 rank 10th $81</span> → slab, cost S$81<br>
         <span style="color:var(--text3)">PSA 9 Bulbasaur 143 #119569490 $77</span> → slab, cost S$77<br>
+        <strong style="color:var(--text)">Quantity:</strong> with <code style="color:var(--accent)">x3</code>, <code style="color:var(--accent)">$X</code> is the <em>total</em> paid, split across the units (<span style="color:var(--text3)">Pikachu V JP x3 $45</span> → S$15 each). <code style="color:var(--accent)">@X</code> or <code style="color:var(--accent)">$X each</code> is the price of one.<br>
         Supports: TAG/PSA/CGC grades, EN/JP/CN/ID languages, sealed keyword, qty (e.g. x3), cert numbers (#), ranks (1st/2nd…)
       </div>
       <textarea class="fi" id="smart-add-input" rows="10"
@@ -1509,8 +1511,13 @@
           <select class="fi" id="ms-type"><option value="raw">Raw Single</option><option value="sealed">Sealed</option></select></div>
         <div class="form-group"><label class="lbl" for="ms-cond">Condition</label>
           <select class="fi" id="ms-cond"><option>Mint</option><option>Near Mint</option><option>Lightly Played</option><option>Moderately Played</option><option>Heavily Played</option><option>Damaged</option></select></div>
-        <div class="form-group"><label class="lbl" for="ms-qty">Qty</label><input class="fi" type="number" id="ms-qty" value="1" min="1"></div>
-        <div class="form-group"><label class="lbl" for="ms-cost">Cost Price (S$)</label><input class="fi" type="number" id="ms-cost" min="0" placeholder="0.00" step="0.01"></div>
+        <div class="form-group"><label class="lbl" for="ms-qty">Qty</label><input class="fi" type="number" id="ms-qty" value="1" min="1" oninput="kjrSingleCostSync()"></div>
+        <div class="form-group"><label class="lbl" for="ms-cost">Cost Price (S$)</label><input class="fi" type="number" id="ms-cost" min="0" placeholder="0.00" step="0.01" oninput="kjrSingleCostSync()" aria-describedby="ms-cost-hint">
+          <div class="kjr-plan kjr-plan-pair" id="ms-cost-basis" role="radiogroup" aria-label="The cost price is" hidden>
+            <label class="kjr-plan-opt"><input type="radio" name="ms-cost-basis" id="ms-cost-total" value="total" checked onchange="kjrSingleCostSync()"><span class="kjr-plan-txt">Total paid</span></label>
+            <label class="kjr-plan-opt"><input type="radio" name="ms-cost-basis" id="ms-cost-each" value="each" onchange="kjrSingleCostSync()"><span class="kjr-plan-txt">Each</span></label>
+          </div>
+          <div class="kjr-switch-hint" id="ms-cost-hint" aria-live="polite"></div></div>
         <div class="form-group"><label class="lbl" for="ms-market">Market Price (S$)</label><input class="fi" type="number" id="ms-market" min="0" placeholder="0.00" step="0.01"></div>
         <div class="form-group"><label class="lbl" for="ms-list">Carousell Price (S$)</label><input class="fi" type="number" id="ms-list" min="0" placeholder="0.00" step="0.01"></div>
         <div class="form-group"><label class="lbl" for="ms-date">Date Purchased</label><input class="fi" type="date" id="ms-date"></div>
@@ -2170,6 +2177,7 @@ The full written guide is on Journal: [**Kujira User Guide**](https://kujira-jou
 
 - **Quick Entry** - press the **+** button (or **Cmd/Ctrl + K**) to add inventory or log a sale from one search box.
 - **Add a card** - type name, set, language, price, e.g. `Charizard ex 223 EN $108`. Slabs: `PSA 10 Eevee 173 #cert`.
+- **Quantity** - add `x2`, and the price is the total paid, split across the units: `Pitch Black ETB x2 $180` is S$90 each. `@$90` or `$90 each` is the price of one.
 - **Card details** - click a Singles or Slabs row, a grid tile or an Overview card (on a phone, tap the card name) to open the card inspector. **Up** and **Down**, or **J** and **K**, move to the next card, **Esc** closes it.
 - **Edit** - Singles and Slabs: **Edit** in the card inspector, or in the row's **...** menu. Other tables: the row's edit button, or on a phone tap the product cell.
 - **Log a sale** - Quick Entry, "Log Sale" tab: search items (Singles, Slabs, ETBs, Booster Boxes, Packs) into the cart, set buyer, date and shipping, then Confirm.
@@ -2206,12 +2214,12 @@ The full written guide is on Journal: [**Kujira User Guide**](https://kujira-jou
 </div>
 
 
-<script src="app.js?v=4.4"></script>
-<script src="features.js?v=4.4"></script>
-<script src="dealer-money.js?v=4.4"></script>
-<script src="dealer-desk.js?v=4.4"></script>
-<script src="dealer-ui.js?v=4.4"></script>
-<script src="dealer-store.js?v=4.4"></script>
-<script src="dealer-production-ui.js?v=4.4"></script>
+<script src="app.js?v=4.5"></script>
+<script src="features.js?v=4.5"></script>
+<script src="dealer-money.js?v=4.5"></script>
+<script src="dealer-desk.js?v=4.5"></script>
+<script src="dealer-ui.js?v=4.5"></script>
+<script src="dealer-store.js?v=4.5"></script>
+<script src="dealer-production-ui.js?v=4.5"></script>
 </body>
 </html>

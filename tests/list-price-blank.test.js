@@ -314,7 +314,7 @@ for (const [label, line, table] of [
 
 test('Quick Entry (⌘K bar): a line for several singles saves every row with no Carousell price', async () => {
   const { ctx, document } = await loadApp({ seed: { singles: [], slabs: [] } });
-  document.getElementById('cmd-add-input').value = 'Pikachu V JP NM x3 $15';
+  document.getElementById('cmd-add-input').value = 'Pikachu V JP NM x3 $45'; // v4.5: a quantity makes the $ the total, so S$45 for three is S$15 each
   await ctx.cmdAddKey({ key: 'Enter', preventDefault() {} });
   const rows = ctx.DB.singles.slice(-3);
   assert.equal(rows.length, 3);

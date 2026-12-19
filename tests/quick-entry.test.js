@@ -51,17 +51,18 @@ test('quick-entry: slabs preserve language and dates in preview and saved rows',
 
 test('quick-entry: sealed product phrases route to existing tables and preserve product quantities', async () => {
   const { ctx, document } = await loadApp({ location: LOCALHOST_LOCATION });
+  // v4.5: with a quantity the typed $ is the TOTAL paid, so each line types the total and the expected unit prices are the old ones (tests/qty-price.test.js covers the rule)
   const cases = [
-    { table: 'etbs', line: 'Crown Zenith ETB JP x2 $30 date 2026-09-01', product: 'Crown Zenith ETB', rows: 2, language: 'JP' },
-    { table: 'boosterBoxes', line: 'SV8 Booster Box x3 $5 date 2026-09-02', product: 'SV8 Booster Box', rows: 1, qty: 3, total: 15 },
-    { table: 'boosterPacks', line: 'SV8 Booster Pack JP x4 $2', product: 'SV8 Booster Pack', rows: 1, qty: 4, total: 8, language: 'JP' },
-    { table: 'boosterPacks', line: 'SV8 Booster Bundle x2 $20', product: 'SV8 Booster Bundle', rows: 1, qty: 2, total: 40 },
-    { table: 'boosterPacks', line: 'SV8 Sleeved Booster x2 $7', product: 'SV8 Sleeved Booster', rows: 1, qty: 2, total: 14 },
-    { table: 'boosterPacks', line: 'SV8 Booster Sleeves x2 $6', product: 'SV8 Booster Sleeves', rows: 1, qty: 2, total: 12 },
-    { table: 'boosterPacks', line: 'SV8 Blister Packs x2 $12', product: 'SV8 Blister Packs', rows: 1, qty: 2, total: 24 },
+    { table: 'etbs', line: 'Crown Zenith ETB JP x2 $60 date 2026-09-01', product: 'Crown Zenith ETB', rows: 2, language: 'JP' },
+    { table: 'boosterBoxes', line: 'SV8 Booster Box x3 $15 date 2026-09-02', product: 'SV8 Booster Box', rows: 1, qty: 3, total: 15 },
+    { table: 'boosterPacks', line: 'SV8 Booster Pack JP x4 $8', product: 'SV8 Booster Pack', rows: 1, qty: 4, total: 8, language: 'JP' },
+    { table: 'boosterPacks', line: 'SV8 Booster Bundle x2 $40', product: 'SV8 Booster Bundle', rows: 1, qty: 2, total: 40 },
+    { table: 'boosterPacks', line: 'SV8 Sleeved Booster x2 $14', product: 'SV8 Sleeved Booster', rows: 1, qty: 2, total: 14 },
+    { table: 'boosterPacks', line: 'SV8 Booster Sleeves x2 $12', product: 'SV8 Booster Sleeves', rows: 1, qty: 2, total: 12 },
+    { table: 'boosterPacks', line: 'SV8 Blister Packs x2 $24', product: 'SV8 Blister Packs', rows: 1, qty: 2, total: 24 },
   ];
 
-  document.getElementById('cmd-add-input').value = 'SV8 Booster Box x3 $5';
+  document.getElementById('cmd-add-input').value = 'SV8 Booster Box x3 $15';
   ctx.cmdAddPreview();
   const preview = document.getElementById('cmd-add-preview').innerHTML;
   assert.match(preview, /Will be added to Booster Boxes/);

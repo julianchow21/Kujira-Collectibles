@@ -4,9 +4,9 @@
 // the eight tags), sw-update.test.js (the worker: CACHE and the precached URLs), dealer-ui.test.js (the Sentry release) and dealer-production-preview.test.js (the
 // fixture serves the current tag). A bump that forgets this file fails them all, and a bump that forgets the page or the worker fails the suite that reads that file.
 // qc.sh and misc-consistency.test.js read the badge off the page instead and check the tags and the release against it, they need no edit.
-const VERSION = '4.4';
-const BADGE_DATE = '15 Dec';
-const CACHE = 'kujira-v107';
+const VERSION = '4.5';
+const BADGE_DATE = '19 Dec';
+const CACHE = 'kujira-v108';
 
 // the eight assets index.html loads with a ?v= tag, in the order it lists them, and the order sw.js precaches them in. The vendored three.js keeps its own version
 const ASSETS = Object.freeze(['styles.css', 'app.js', 'features.js', 'dealer-money.js', 'dealer-desk.js', 'dealer-ui.js', 'dealer-store.js', 'dealer-production-ui.js']);

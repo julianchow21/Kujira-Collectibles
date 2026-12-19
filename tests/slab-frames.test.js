@@ -441,17 +441,17 @@ test('slab css: the new tokens are in the theme blocks, the glints change with t
 });
 
 // ── the build ───────────────────────────────────────────────────────────────────────────────────────────────────────────────
-test('version: the build is v4.4 (15 Dec), and the page, the worker and the pin file agree', () => {
-  assert.equal(V.BADGE, 'v4.4 (15 Dec)');
-  assert.equal(V.CACHE, 'kujira-v107');
-  assert.equal(V.RELEASE, 'kujira-collectibles@4.4');
+test('version: the build is v4.5 (19 Dec), and the page, the worker and the pin file agree', () => {
+  assert.equal(V.BADGE, 'v4.5 (19 Dec)');
+  assert.equal(V.CACHE, 'kujira-v108');
+  assert.equal(V.RELEASE, 'kujira-collectibles@4.5');
   const html = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
   const sw = fs.readFileSync(path.join(ROOT, 'sw.js'), 'utf8');
-  assert.match(html, /id="app-ver"[^>]*>v4\.4 \(15 Dec\)</);
-  assert.ok(html.includes("release: 'kujira-collectibles@4.4'") || html.includes('kujira-collectibles@4.4'), 'the Sentry release');
-  for (const a of V.ASSETS) assert.ok(html.includes(a + '?v=4.4'), a + ' tag');
-  assert.doesNotMatch(html, /\?v=4\.3/, 'no stale tag');
-  assert.match(sw, /^const CACHE = 'kujira-v107';$/m);
-  for (const a of V.ASSETS) assert.ok(sw.includes("'./" + a + "?v=4.4'"), a + ' precached at 4.4');
-  assert.doesNotMatch(sw, /\?v=4\.3/);
+  assert.match(html, /id="app-ver"[^>]*>v4\.5 \(19 Dec\)</);
+  assert.ok(html.includes("release: 'kujira-collectibles@4.5'") || html.includes('kujira-collectibles@4.5'), 'the Sentry release');
+  for (const a of V.ASSETS) assert.ok(html.includes(a + '?v=4.5'), a + ' tag');
+  assert.doesNotMatch(html, /\?v=4\.4/, 'no stale tag');
+  assert.match(sw, /^const CACHE = 'kujira-v108';$/m);
+  for (const a of V.ASSETS) assert.ok(sw.includes("'./" + a + "?v=4.5'"), a + ' precached at 4.5');
+  assert.doesNotMatch(sw, /\?v=4\.4/);
 });

@@ -7712,10 +7712,12 @@ function openSmartAdd(mode) {
       helpEl.innerHTML =
         '<strong style="color:var(--text)">Type or paste one single per line.</strong> ' +
         '<strong style="color:var(--text)">Price = cost.</strong> Every <code style="color:var(--accent)">$X</code> is what you paid.<br>' +
+        '<strong style="color:var(--text)">Quantity:</strong> with <code style="color:var(--accent)">x3</code>, <code style="color:var(--accent)">$X</code> is the <em>total</em> paid, split across the cards. <code style="color:var(--accent)">@X</code> or <code style="color:var(--accent)">$X each</code> is the price of one.<br>' +
         'Examples:<br>' +
         '<span style="color:var(--text3)">Eevee 173 EN NM $9</span><br>' +
         '<span style="color:var(--text3)">Charmander 44 sealed EN $30</span><br>' +
-        '<span style="color:var(--text3)">Pikachu V JP NM x3 $15</span>';
+        '<span style="color:var(--text3)">Pikachu V JP NM x3 $45</span> → 3 rows, S$15 each<br>' +
+        '<span style="color:var(--text3)">Pikachu V JP NM x3 @$15</span> → 3 rows, S$15 each';
     } else {
       // Generic Smart Add (the original help text).
       helpEl.innerHTML =
@@ -7726,6 +7728,7 @@ function openSmartAdd(mode) {
         '<span style="color:var(--text3)">Charmander 44 sealed EN $30</span> → sealed single, cost S$30<br>' +
         '<span style="color:var(--text3)">Eevee 173 TAG 10 cert L6786028 rank 10th $81</span> → slab, cost S$81<br>' +
         '<span style="color:var(--text3)">PSA 9 Bulbasaur 143 #119569490 $77</span> → slab, cost S$77<br>' +
+        '<strong style="color:var(--text)">Quantity:</strong> with <code style="color:var(--accent)">x3</code>, <code style="color:var(--accent)">$X</code> is the <em>total</em> paid, split across the units (<span style="color:var(--text3)">Pikachu V JP x3 $45</span> → S$15 each). <code style="color:var(--accent)">@X</code> or <code style="color:var(--accent)">$X each</code> is the price of one.<br>' +
         'Supports: TAG/PSA/CGC grades, EN/JP/CN/ID languages, sealed keyword, qty (e.g. x3), cert numbers (#), ranks (1st/2nd…)';
     }
   }
@@ -7733,7 +7736,7 @@ function openSmartAdd(mode) {
     inputEl.placeholder = smartAddMode === 'slab'
       ? 'PSA 10 Charizard ex 223 EN #119569490 $850\nTAG 9 Eevee 173 cert L6786028 rank 10th $81\nCGC 9.5 Mew Promo $120'
       : smartAddMode === 'single'
-        ? 'Eevee 173 EN NM $9\nCharmander 44 sealed EN $30\nPikachu V JP NM x3 $15'
+        ? 'Eevee 173 EN NM $9\nCharmander 44 sealed EN $30\nPikachu V JP NM x3 $45'
         : 'Eevee 173 EN NM $9\nCharmander 44 sealed EN $30\nEevee 173 TAG 10 cert L6786028 rank 10th $81\nPSA 9 Bulbasaur 143 #119569490 $77';
   }
   openModal('modal-smart-add');
@@ -7757,14 +7760,56 @@ function _quickEntrySealedTable(text) {
   return '';
 }
 
+// ── Quantity price rule (v4.5, 19/12/2026) ───────────────────────────────────────────────────────────
+// With a quantity above 1, a typed price is the TOTAL paid and is split evenly across the units: "Pitch Black ETB x2 $180" is S$90 each. "@X", "X each",
+// "$X each" and "$X ea" are the price of one unit and are not split. A quantity of 1 is unchanged. The cents of an uneven split go to the first rows, so
+// the rows sum exactly to the total (S$100 for 3 is 33.34, 33.33, 33.33). A stored cost is always per unit, because the totals multiply it by the quantity,
+// and it is a number to the cent. Only the cost is split: Quick Entry and Smart Add never set listPrice (null) or marketPrice (blank), those stay as they were.
+// kjrQtyCostSplit is pure. It returns null for a missing or unusable price, else { qty, each, total, unit, bump }: total is what was paid, unit is the cost
+// of every row after the first `bump` ones, and those first rows cost one cent more. kjrQtyCostAt(split, i) is the cost of row i.
+function kjrQtyCostSplit(amount, qty, each) {
+  const value = typeof amount === 'number' ? amount : parseFloat(amount);
+  if (!Number.isFinite(value) || value < 0) return null;
+  const q = Math.max(1, parseInt(qty, 10) || 1);
+  const toCents = n => Math.round((n + Number.EPSILON) * 100);
+  if (q === 1) return { qty: 1, each: false, total: value, unit: value, bump: 0 };
+  if (each) return { qty: q, each: true, total: toCents(value * q) / 100, unit: value, bump: 0 };
+  const totalCents = toCents(value);
+  const baseCents = Math.floor(totalCents / q);
+  return { qty: q, each: false, total: totalCents / 100, unit: baseCents / 100, bump: totalCents - baseCents * q };
+}
+function kjrQtyCostAt(split, i) {
+  if (!split) return '';
+  return i < split.bump ? Math.round(split.unit * 100 + 1) / 100 : split.unit;
+}
+// One unit's cost when every unit sits on a single row (a Booster Box or Pack row keeps a Quantity, the Add Single form too): the total over the quantity,
+// to the cent. An uneven split cannot be exact on one row, so a Booster row keeps the exact total in Total Price and this rounded figure in Unit Price.
+function kjrQtyCostUnit(split) {
+  if (!split) return '';
+  if (split.each || split.qty === 1) return split.unit;
+  return Math.round((split.total / split.qty + Number.EPSILON) * 100) / 100;
+}
+// The line the previews and the confirmation toast show for a quantity above 1: "2 × S$90 = S$180 total", "2 × S$90 each = S$180 total" for a per-unit
+// price, "3 × S$33.33 (+1c on the first row) = S$100 total" when the cents spread over rows, "3 × S$33.33 (rounded) = S$100 total" when one row holds
+// them all (oneRow). Empty for no price and for a quantity of 1. A slab never splits (costSplit.qty is 1), it saves as one row whatever the quantity says.
+function kjrQtyCostText(p, oneRow) {
+  const sp = p && p.costSplit;
+  if (!sp || sp.qty < 2) return '';
+  const money = n => fmt(n, Number.isInteger(n) ? 0 : 2);
+  let text = sp.qty + ' × ' + money(oneRow ? kjrQtyCostUnit(sp) : sp.unit) + (sp.each ? ' each' : '');
+  if (sp.bump) text += oneRow ? ' (rounded)' : ' (+1c on the first ' + (sp.bump > 1 ? sp.bump + ' rows' : 'row') + ')';
+  return text + ' = ' + money(sp.total) + ' total';
+}
+
 function parseSmartLine(raw) {
   const line = raw.trim();
   if (!line) return null;
 
   let s = line;
   // listPrice is seeded null, not 0: Quick Entry never sets a Carousell price, so a new row has no price rather than a typed S$0.
+  // costPrice is the amount as typed. priceEach says it was typed per unit, costSplit holds the per-row costs (see kjrQtyCostSplit above).
   const result = { _raw: line, name: '', type: 'raw', language: 'EN', condition: 'Near Mint',
-    qty: 1, listPrice: null, costPrice: '', marketPrice: '', set: '', notes: '',
+    qty: 1, listPrice: null, costPrice: '', priceEach: false, costSplit: null, marketPrice: '', set: '', notes: '',
     status: 'Available', grader: '', grade: '', certNo: '', rank: '',
     dateListed: '', datePurchased: '', date: '', targetTable: 'singles' };
 
@@ -7936,22 +7981,40 @@ function parseSmartLine(raw) {
   // with old paste formats - they map to the same field anyway - and take
   // the FIRST $ amount that appears. Any additional $ amounts are dropped
   // silently (with a note in the parsed result so the preview can flag it).
+  //
+  // Quantity (v4.5): with a quantity above 1 the amount is the TOTAL paid and is split across the units. "@X", "@$X", "X each", "X ea", "$X each",
+  // "$X ea", "each $X" and "ea $X" mark the price of ONE unit instead (priceEach). A "total" word beside the amount ("$180 total", "total $180") is
+  // dropped from the name, it is what a bare amount already means. The amount stays in costPrice as typed, the per-row costs come from kjrQtyCostSplit.
+  // A "$" amount is the price whenever the line has one. "@X" and "X each" are read only on a line with no "$" amount, so a card number that
+  // happens to sit before "each" is never taken for the price.
   const priceTokens = [];
-  const priceRx = /(?:cost|paid|bought|buy|list|ask|asking|carousell|market|mkt|worth|price|@)?\s*\$\s*([\d.]+)/gi;
+  const dollarRx = /(?:\b(each|ea)\b\s*)?(cost|paid|bought|buy|list|ask|asking|carousell|market|mkt|worth|price|total|@)?\s*\$\s*([\d.]+)(?:\s*\/?\s*(each|ea)\b)?(?:\s+total\b)?/gi;
   let pm;
-  while ((pm = priceRx.exec(s)) !== null) {
-    priceTokens.push({ value: parseFloat(pm[1]), full: pm[0] });
+  while ((pm = dollarRx.exec(s)) !== null) {
+    priceTokens.push({ value: parseFloat(pm[3]), full: pm[0], each: !!pm[1] || pm[2] === '@' || !!pm[4] });
   }
+  if (!priceTokens.length) {
+    const bareRx = /@\s*(\d+(?:\.\d+)?)|(?:^|\s)(\d+(?:\.\d+)?)\s*\/?\s*(?:each|ea)\b/gi;
+    while ((pm = bareRx.exec(s)) !== null) {
+      priceTokens.push({ value: parseFloat(pm[1] !== undefined ? pm[1] : pm[2]), full: pm[0], each: true });
+    }
+  }
+  const pricedTokens = priceTokens.filter(t => Number.isFinite(t.value)); // "$." is no price, it is still taken out of the name
   if (priceTokens.length) {
-    result.costPrice = priceTokens[0].value;
-    if (priceTokens.length > 1) {
-      result._extraPrices = priceTokens.slice(1).map(t => t.value);
+    if (pricedTokens.length) {
+      result.costPrice = pricedTokens[0].value;
+      result.priceEach = pricedTokens[0].each;
+      if (pricedTokens.length > 1) {
+        result._extraPrices = pricedTokens.slice(1).map(t => t.value);
+      }
     }
     // Remove every matched $ token from the leftover so the name parser
     // doesn't pick up "$108" as part of the card name.
     priceTokens.forEach(t => { s = s.replace(t.full, ''); });
     s = s.replace(/\s{2,}/g, ' ').trim();
   }
+  // The per-row costs. A slab saves as one row whatever the quantity says, so for a slab the quantity is 1 and nothing splits.
+  if (result.costPrice !== '') result.costSplit = kjrQtyCostSplit(result.costPrice, result.type === 'slab' ? 1 : result.qty, result.priceEach);
 
   // ── Set code  sv3 / s12a / swsh / xy etc ─────────────────────
   const setM = s.match(/\b(sv\d+[a-z]?|s\d+[a-z]?|swsh\d*|xy\d*|sm\d*|bw\d*|dp\d*|promo)\b/i);
@@ -8013,7 +8076,10 @@ function previewSmartAdd() {
     if (p.set) meta.push('Set: ' + esc(p.set));
     // Cost only - that's the entry-time field. Market & Carousell are
     // set later via the inline column editors on the Singles/Slabs tabs.
-    if (p.costPrice !== '' && p.costPrice !== undefined) meta.push('<strong style="color:var(--text)">Cost: S$' + p.costPrice + '</strong>');
+    // A quantity above 1 shows the maths instead of the typed amount: "2 × S$90 = S$180 total" (v4.5, kjrQtyCostText).
+    const qtyCost = kjrQtyCostText(p);
+    if (qtyCost) meta.push('<strong style="color:var(--text)">Cost: ' + esc(qtyCost) + '</strong>');
+    else if (p.costPrice !== '' && p.costPrice !== undefined) meta.push('<strong style="color:var(--text)">Cost: S$' + p.costPrice + '</strong>');
     // Heads-up if the user accidentally typed two $ amounts on one line.
     if (p._extraPrices && p._extraPrices.length) {
       meta.push('<span style="color:#f59e0b">⚠ ignored extra: ' + p._extraPrices.map(v => '$'+v).join(', ') + '</span>');
@@ -8060,11 +8126,12 @@ function saveSmartAdd() {
     } else {
       const qty = Math.max(1, parseInt(p.qty)||1);
       for (let q = 0; q < qty; q++) {
+        // costPrice is this row's share of the typed price (v4.5, kjrQtyCostSplit): the whole of it for one unit, the total split for several.
         const item = normalizeRecord('singles', {
           id: genId('s'), name: p.name, set: p.set, language: p.language,
           type: p.type === 'sealed' ? 'sealed' : 'raw',
           condition: p.condition, qty: 1,
-          listPrice: p.listPrice, costPrice: p.costPrice, marketPrice: p.marketPrice,
+          listPrice: p.listPrice, costPrice: kjrQtyCostAt(p.costSplit, q), marketPrice: p.marketPrice,
           status: p.status, notes: p.notes, priceHistory: []
         });
         kjrStampCreatedMetadata(item, 'singles');
@@ -8522,7 +8589,10 @@ function cmdAddPreview() {
   }
   meta.push('Date: ' + parsed.dateListed);
   if (parsed.listPrice) meta.push('S$' + parsed.listPrice);
-  if (parsed.costPrice !== '') meta.push('Cost S$' + parsed.costPrice);
+  // A quantity above 1 shows the maths instead of the typed amount: "2 × S$90 = S$180 total" (v4.5, kjrQtyCostText).
+  const qtyCost = kjrQtyCostText(parsed, targetTable === 'boosterBoxes' || targetTable === 'boosterPacks');
+  if (qtyCost) meta.push('Cost ' + qtyCost);
+  else if (parsed.costPrice !== '') meta.push('Cost S$' + parsed.costPrice);
   el.innerHTML =
     '<div class="cmd-section-label">Will be added to ' + (targetLabels[targetTable] || 'Singles') + '</div>' +
     '<div class="cmd-result selected">' +
@@ -8567,17 +8637,20 @@ async function cmdAddKey(e) {
     } else if (targetTable === 'etbs') {
       const qty = Math.max(1, parseInt(parsed.qty)||1);
       for (let q = 0; q < qty; q++) {
+        // One ETB per row, so a row's totalPrice is its own share of the typed price (v4.5, kjrQtyCostSplit): "x2 $180" is S$90 on each.
         addRecord('etbs', normalizeRecord('etbs', {
           id: genId('etb'), product: parsed.name, status: 'In Stock',
-          totalPrice: parsed.costPrice, marketPrice: parsed.marketPrice,
+          totalPrice: kjrQtyCostAt(parsed.costSplit, q), marketPrice: parsed.marketPrice,
           condition: 'Mint', language: parsed.language, date: parsed.date, notes: parsed.notes,
         }));
       }
       renderEtbs();
     } else if (targetTable === 'boosterBoxes' || targetTable === 'boosterPacks') {
       const qty = Math.max(1, parseInt(parsed.qty)||1);
-      const unitPrice = parsed.costPrice === '' ? '' : parsed.costPrice;
-      const totalPrice = unitPrice === '' ? '' : unitPrice * qty;
+      // One row keeps the whole quantity (v4.5): Total Price is what was paid, Unit Price is one unit of it. "x3 $15" is S$15 in all and S$5 each,
+      // "x3 @$5" is S$5 each and S$15 in all.
+      const unitPrice = kjrQtyCostUnit(parsed.costSplit);
+      const totalPrice = parsed.costSplit ? parsed.costSplit.total : '';
       addRecord(targetTable, normalizeRecord(targetTable, {
         id: genId(targetTable === 'boosterBoxes' ? 'bb' : 'bp'), product: parsed.name,
         status: targetTable === 'boosterBoxes' ? 'Unopened Stock' : 'Sealed', qty,
@@ -8592,12 +8665,14 @@ async function cmdAddKey(e) {
         const newId = genId('s');
         const singleItem = normalizeRecord('singles', { id: newId, name: parsed.name, set: parsed.set, language: parsed.language,
           type: parsed.type === 'sealed' ? 'sealed' : 'raw', condition: parsed.condition, qty: 1,
-          listPrice: parsed.listPrice, costPrice: parsed.costPrice, marketPrice: parsed.marketPrice,
+          listPrice: parsed.listPrice, costPrice: kjrQtyCostAt(parsed.costSplit, q), marketPrice: parsed.marketPrice,
           status: 'Available', notes: parsed.notes, datePurchased: parsed.datePurchased, priceHistory: [] });
         addRecord('singles', singleItem);
       }
       renderSingles();
     }
+    // What a quantity above 1 did to the typed price (v4.5): "2 × S$90 = S$180 total". It goes in the changelog and the toast so the split can be checked.
+    const qtyCost = kjrQtyCostText(parsed, targetTable === 'boosterBoxes' || targetTable === 'boosterPacks');
     // Keep local persistence immediate and consume the submitted line before
     // the first await. A second Enter must therefore see an empty field, and
     // a new draft typed while cloud sync is pending must remain untouched.
@@ -8607,7 +8682,7 @@ async function cmdAddKey(e) {
       const qty = addedRecords.length;
       clLog('add', 'singles', representative.name,
         _clSummary('singles', representative) +
-        (qty > 1 ? ' · ×' + qty + ' rows (ids: ' + addedRecords.slice(0,3).map(r => r.item.id).join(', ') + (qty > 3 ? '…' : '') + ')' : '') +
+        (qty > 1 ? ' · ×' + qty + ' rows' + (qtyCost ? ', ' + qtyCost : '') + ' (ids: ' + addedRecords.slice(0,3).map(r => r.item.id).join(', ') + (qty > 3 ? '…' : '') + ')' : '') +
         ' · via Quick Entry');
     } else {
       addedRecords.forEach(({ table, item }) => {
@@ -8620,7 +8695,7 @@ async function cmdAddKey(e) {
     const count = primary.table === 'boosterBoxes' || primary.table === 'boosterPacks'
       ? ((primary.item.qty || 1) > 1 ? ' ×' + primary.item.qty : '')
       : (addedRecords.length > 1 ? ' ×' + addedRecords.length + ' rows' : '');
-    toast(label + ' added' + count + ': ' + (primary.item.product || primary.item.name));
+    toast(label + ' added' + count + ': ' + (primary.item.product || primary.item.name) + (qtyCost ? ', ' + qtyCost : ''));
     document.getElementById('cmd-add-input').value = '';
     document.getElementById('cmd-add-preview').innerHTML = '';
     document.getElementById('cmd-add-input').focus();
@@ -14273,12 +14348,50 @@ function _preserveUnreadableModalDate(norm, existing, key, typed) {
   norm[key] = stored;
 }
 
+// ── Add Single: is the Cost Price the total paid or the price of each? (v4.5) ─────────────────────────────────────
+// A Singles row keeps its Quantity and its Cost Price per unit (every total multiplies the two), so with a quantity above 1 the form has to be told which
+// one it was given. "Total paid" is split by the quantity before it is stored, "Each" is stored as typed. Adding opens on Total paid, the rule Quick Entry
+// and Smart Add follow. Editing opens on Each, because the number shown there is the stored per-unit cost. A form with neither radio set saves as typed.
+function _kjrSingleCostIsTotal() {
+  const total = document.getElementById('ms-cost-total');
+  return !!(total && total.checked === true);
+}
+function _kjrSingleCostBasisSet(total) {
+  const t = document.getElementById('ms-cost-total'), e = document.getElementById('ms-cost-each');
+  if (t) t.checked = !!total;
+  if (e) e.checked = !total;
+}
+// The toggle and the line under the field follow the quantity and the cost as they are typed. One card needs no toggle, both choices mean the same.
+function kjrSingleCostSync() {
+  const qtyEl = document.getElementById('ms-qty'), costEl = document.getElementById('ms-cost');
+  const box = document.getElementById('ms-cost-basis'), hint = document.getElementById('ms-cost-hint');
+  if (!qtyEl || !costEl || !box || !hint) return;
+  const qty = Number(String(qtyEl.value).trim());
+  const many = Number.isInteger(qty) && qty > 1;
+  box.hidden = !many;
+  hint.textContent = '';
+  const raw = String(costEl.value).trim();
+  const typed = raw === '' ? NaN : parseFloat(raw);
+  if (!many || !Number.isFinite(typed)) return;
+  const split = kjrQtyCostSplit(typed, qty, !_kjrSingleCostIsTotal());
+  if (!split) return;
+  let text = kjrQtyCostText({ costSplit: split }, true);
+  if (split.bump) {
+    // One row cannot hold an uneven total to the cent, so say what it will hold.
+    const each = kjrQtyCostUnit(split);
+    text += '. The row stores ' + fmt(each, 2) + ' each, ' + fmt(Math.round(each * qty * 100) / 100, 2) + ' in all.';
+  }
+  hint.textContent = text;
+}
+
 function openAddSingle(opts) {
   _modalEditContexts.singles = null;
   document.getElementById('ms-id').value = '';
   document.getElementById('modal-single-title').textContent = 'Add Single';
   ['ms-name','ms-set','ms-cost','ms-market','ms-list','ms-date','ms-notes','ms-alert','ms-ebay-url','ms-carousell-url','ms-tcgdexid'].forEach(id => document.getElementById(id).value = '');
   document.getElementById('ms-qty').value = 1;
+  _kjrSingleCostBasisSet(true);
+  kjrSingleCostSync();
   document.getElementById('ms-lang').value = 'EN';
   document.getElementById('ms-type').value = 'raw';
   document.getElementById('ms-cond').value = 'Near Mint';
@@ -14301,6 +14414,8 @@ function openEditSingle(id) {
   document.getElementById('ms-cond').value = canonicalCondition(item.condition)||'Near Mint';
   document.getElementById('ms-qty').value = item.qty||1;
   document.getElementById('ms-cost').value = item.costPrice ?? '';
+  _kjrSingleCostBasisSet(false); // the stored cost is per unit, so an edit opens on Each (v4.5)
+  kjrSingleCostSync();
   document.getElementById('ms-list').value = item.listPrice ?? '';
   document.getElementById('ms-market').value = item.marketPrice ?? '';
   document.getElementById('ms-date').value = toIsoDateStr(item.datePurchased);
@@ -14384,6 +14499,14 @@ function _saveSingleNow(id) {
   // Carousell price is optional too: blank saves as null (no price), never 0,
   // and a typed "0" stays 0 (kjrNumOrNull, features.js).
   const _cost   = document.getElementById('ms-cost').value;
+  // The row keeps its cost per unit. With a quantity above 1 and "Total paid" chosen, the typed cost is split by the quantity first (v4.5, kjrQtyCostSplit):
+  // 3 cards for S$90 store S$30. "Each", and any quantity of 1, store the cost as typed.
+  let _costEach = _cost === '' ? '' : kjrNum(_cost);
+  let _costMaths = '';
+  if (_costEach !== '' && _validated.qty > 1 && _kjrSingleCostIsTotal()) {
+    const split = kjrQtyCostSplit(_costEach, _validated.qty, false);
+    if (split) { _costMaths = kjrQtyCostText({ costSplit: split }, true); _costEach = kjrQtyCostUnit(split); }
+  }
   const _market = document.getElementById('ms-market').value;
   const _msDate = document.getElementById('ms-date').value;
   // The "Custom card, price by hand" switch. Checked saves customCard: true, unchecked saves no key at all (as every row had before the
@@ -14397,7 +14520,7 @@ function _saveSingleNow(id) {
     condition: document.getElementById('ms-cond').value,
     qty: _validated.qty,
     listPrice: kjrNumOrNull(document.getElementById('ms-list').value),
-    costPrice: _cost === '' ? '' : kjrNum(_cost),
+    costPrice: _costEach,
     marketPrice: _market === '' ? '' : kjrNum(_market),
     datePurchased: formatDateInput(_msDate),
     status: document.getElementById('ms-status').value,
@@ -14469,7 +14592,7 @@ function _saveSingleNow(id) {
   }
   markDirty('singles', norm.id);
   saveData(); closeModal('modal-single', true); renderSingles(); // force: already saved
-  toast(id ? 'Updated!' : 'Added!');
+  toast(id ? 'Updated!' : ('Added!' + (_costMaths ? ' ' + _costMaths : '')));
   // Audit: full snapshot on add, field-level diff on edit.
   const extra = _clSummary('singles', norm);
   clLog(id ? 'edit' : 'add', 'singles', norm.name, extra);

@@ -450,3 +450,24 @@ test('Quick Entry: a line at its limit saves in full', async () => {
   assert.deepEqual([ctx.DB.boosterPacks.length, ctx.DB.boosterPacks[0].qty, ctx.DB.boosterPacks[0].unitPrice, ctx.DB.boosterPacks[0].totalPrice], [1, 9999, 1, 9999]);
   assert.equal(app.toasts.at(-1).error, false);
 });
+
+// v4.8: no empty brackets after the sealed marker, and Smart Add keeps the slab language and the single's typed date, as Quick Entry does.
+test('v4.8: "(Sealed)" leaves no empty brackets, Smart Add keeps slab language and single date', async () => {
+  const sa = await fresh();
+  for (const line of ['Eevee 173 (Sealed)', 'Eevee 173 [sealed] $10', 'Mew ex 53 ( Sealed ) x2 $30']) {
+    const p = sa.ctx.parseSmartLine(line);
+    assert.equal(p.type, 'sealed', line);
+    assert.doesNotMatch(p.name, /\(\s*\)|\[\s*\]/, line);
+    assert.doesNotMatch(p.name, /\s{2,}|\s$/, line);
+  }
+  assert.match(sa.ctx.parseSmartLine('Eevee 173 (Sealed)').name, /^Eevee 173$/i);
+  smartAdd(sa, ['TAG 9 Eevee 173 JP', 'Pikachu 25 date 2026-09-10 $5']);
+  const slab = sa.ctx.DB.slabs.find((r) => /Eevee/i.test(r.name));
+  assert.ok(slab, 'slab saved');
+  assert.equal(slab.language, sa.ctx.parseSmartLine('TAG 9 Eevee 173 JP').language);
+  assert.notEqual(slab.language, undefined);
+  const single = sa.ctx.DB.singles.find((r) => /Pikachu/i.test(r.name));
+  assert.ok(single, 'single saved');
+  assert.equal(single.datePurchased, sa.ctx.parseSmartLine('Pikachu 25 date 2026-09-10 $5').datePurchased);
+  assert.ok(single.datePurchased, 'typed date kept');
+});

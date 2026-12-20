@@ -7862,6 +7862,10 @@ function kjrInsertNewRow(table, item) {
   return item;
 }
 
+// Take the "sealed" marker out of a typed name, with the brackets it leaves empty: "Eevee 173 (Sealed)" saves as "Eevee 173", never "Eevee 173 ()" (v4.8).
+function _kjrStripSealedWord(s) {
+  return String(s).replace(/\bsealed\b/gi, '').replace(/\(\s*\)|\[\s*\]/g, '').replace(/\s{2,}/g, ' ').trim();
+}
 function parseSmartLine(raw) {
   const line = raw.trim();
   if (!line) return null;
@@ -7933,10 +7937,10 @@ function parseSmartLine(raw) {
   if (result.type !== 'slab' && sealedTable) {
     result.type = 'sealed';
     result.targetTable = sealedTable;
-    s = s.replace(/\bsealed\b/gi, '').trim();
+    s = _kjrStripSealedWord(s);
   } else if (result.type !== 'slab' && /\bsealed\b/i.test(s)) {
     result.type = 'sealed';
-    s = s.replace(/\bsealed\b/gi, '').trim();
+    s = _kjrStripSealedWord(s);
   }
 
   // ── Date ──────────────────────────────────────────────────────────────
@@ -8211,12 +8215,14 @@ function saveSmartAdd() {
         addedSealedRecords.push({ table, item: row });
       });
     } else if (p.type === 'slab') {
-      const item = {
+      // The same fields Quick Entry saves, language included (v4.8, Smart Add used to drop it, so "TAG 9 Eevee 173 JP" lost its JP).
+      const item = normalizeRecord('slabs', {
         id: genId('sl'), name: p.name, type: 'slab',
         grader: p.grader, grade: p.grade, certNo: p.certNo, rank: p.rank,
+        language: p.language,
         listPrice: p.listPrice, costPrice: p.costPrice, marketPrice: p.marketPrice,
         dateListed: p.dateListed, status: p.status, notes: p.notes, priceHistory: []
-      };
+      });
       kjrStampCreatedMetadata(item, 'slabs');
       DB.slabs.push(item);
       markDirty('slabs', item.id);
@@ -8232,7 +8238,7 @@ function saveSmartAdd() {
           type: p.type === 'sealed' ? 'sealed' : 'raw',
           condition: p.condition, qty: 1,
           listPrice: p.listPrice, costPrice: kjrQtyCostAt(p.costSplit, q), marketPrice: p.marketPrice,
-          status: p.status, notes: p.notes, priceHistory: []
+          status: p.status, notes: p.notes, datePurchased: p.datePurchased, priceHistory: [] // the typed date, as Quick Entry keeps it (v4.8)
         });
         kjrStampCreatedMetadata(item, 'singles');
         DB.singles.push(item);

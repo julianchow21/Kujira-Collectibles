@@ -2658,7 +2658,7 @@ body{padding-left:var(--kjr-side-w)}
 
 /* ── Phone header, 600px and below ── */
 @media (max-width: 600px){
-  .topbar{position:sticky;top:0;bottom:auto;left:auto;flex-direction:row;align-items:center;gap:8px;height:calc(56px + env(safe-area-inset-top));padding:env(safe-area-inset-top) max(12px,env(safe-area-inset-right)) 0 max(16px,env(safe-area-inset-left));background:var(--bg);border-right:0;border-bottom:1px solid var(--border)}
+  .topbar{position:sticky;top:0;bottom:auto;left:auto;flex-direction:row;align-items:center;gap:8px;height:calc(56px + env(safe-area-inset-top));padding:env(safe-area-inset-top) max(12px,env(safe-area-inset-right)) 0 max(16px,env(safe-area-inset-left));background:var(--bg);border-right:0;border-bottom:1px solid color-mix(in srgb,var(--border) 50%,transparent)}
   .logo{flex:none;gap:10px}
   .logo-whale{width:34px;height:34px}
   .logo-title{font-size:17px}

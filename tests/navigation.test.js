@@ -1075,7 +1075,7 @@ test('css: the Sentry drawer carries its shadow only while it is open, so a clos
 test('css: the phone header is a sticky 56px row with round 44px buttons and the status dot on Settings', () => {
   const ph = shellRules.slice(shellRules.indexOf('@media (max-width: 600px){\n  .topbar{position:sticky'), shellRules.indexOf('.btb-item{flex:1 1 0'));
   assert.match(ph, /\.topbar\{position:sticky;top:0;bottom:auto;left:auto;flex-direction:row;align-items:center;gap:8px;height:calc\(56px \+ env\(safe-area-inset-top\)\);/);
-  assert.match(ph, /background:var\(--bg\);border-right:0;border-bottom:1px solid var\(--border\)\}/, 'solid, sticky and without a backdrop');
+  assert.match(ph, /background:var\(--bg\);border-right:0;border-bottom:1px solid color-mix\(in srgb,var\(--border\) 50%,transparent\)\}/, 'solid, sticky and without a backdrop');
   assert.match(ph, /\.logo-whale\{width:34px;height:34px\}/);
   assert.match(ph, /\.logo-title\{font-size:17px\}/);
   assert.match(ph, /\.logo-sub\{display:none\}/, '"Collectibles" is hidden');

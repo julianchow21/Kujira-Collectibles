@@ -45,7 +45,9 @@ test('header band: the page goes under the status bar, so the page must paint th
   assert.equal(decl.background, 'var(--bg)', 'the header is the page colour, solid');
   assert.equal(decl.height, 'calc(56px + env(safe-area-inset-top))', 'it includes the strip under the status bar');
   assert.match(decl.padding, /^env\(safe-area-inset-top\) /, 'and pads its own content below it');
-  assert.equal(decl['border-bottom'], '1px solid var(--border)', 'the hairline is the only edge');
+  // v4.9 (PKMN-51): the strip, the header and the page measured the same colour on the phone, so the full-width hairline was all that made the header
+  // read as a band. It is drawn at half strength over the header's own --bg.
+  assert.equal(decl['border-bottom'], '1px solid color-mix(in srgb,var(--border) 50%,transparent)', 'a softened hairline is the only edge');
   for (const k of ['background-image', 'backdrop-filter', 'filter', 'opacity', 'box-shadow']) assert.equal(decl[k], undefined, 'nothing translucent or tinted on the header: ' + k);
   // and the page behind it is the same token, with no gradient on the root
   assert.match(bare, /\nbody\{[^}]*background:var\(--bg\);/);

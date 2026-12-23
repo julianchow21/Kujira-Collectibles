@@ -12,7 +12,7 @@
 // These drive the real functions in the vm sandbox, the way tests/qty-price.test.js and tests/quick-entry.test.js do.
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { loadApp, plain } = require('./harness.js');
+const { loadApp, plain, ROOT } = require('./harness.js');
 
 const TABLES = ['singles', 'slabs', 'etbs', 'boosterBoxes', 'boosterPacks'];
 const RENDERS = ['renderSingles', 'renderSlabs', 'renderEtbs', 'renderBoosterBoxes', 'renderBoosterPacks'];
@@ -470,4 +470,41 @@ test('v4.8: "(Sealed)" leaves no empty brackets, Smart Add keeps slab language a
   assert.ok(single, 'single saved');
   assert.equal(single.datePurchased, sa.ctx.parseSmartLine('Pikachu 25 date 2026-09-10 $5').datePurchased);
   assert.ok(single.datePurchased, 'typed date kept');
+});
+
+// ── the way in (v4.12, PKMN-82) ───────────────────────────────────────────────────────────────────
+
+test('Add several at once: the Add tab has a button that opens Smart Add', () => {
+  const html = require('node:fs').readFileSync(ROOT + '/index.html', 'utf8');
+  const panel = html.slice(html.indexOf('id="cmd-add-panel"'), html.indexOf('id="cmd-sell-panel"'));
+  assert.match(panel, /<button type="button"[^>]*onclick="cmdAddSeveral\(\)">Add several at once<\/button>/);
+});
+
+test('Add several at once: Smart Add opens before the bar closes, and a typed line goes along instead of being lost', async () => {
+  const app = await fresh();
+  const { ctx, document } = app;
+  const order = [];
+  ctx.openModal = (id) => { document.getElementById(id).dataset.dirty = '0'; order.push('open ' + id + ' with "' + document.getElementById('smart-add-input').value + '"'); };
+  const close = ctx.closeCmdBar;
+  ctx.closeCmdBar = () => { order.push('close bar'); return close(); };
+  document.getElementById('cmd-add-input').value = '  Pitch Black ETB x2 $180 ';
+  ctx.cmdAddSeveral();
+  assert.deepEqual(order, ['open modal-smart-add with ""', 'close bar'], 'the dialog opens under the bar, then the bar closes');
+  assert.equal(document.getElementById('modal-smart-add').dataset.dirty, '1', 'closing it asks before dropping the line');
+  assert.equal(document.getElementById('smart-add-input').value, 'Pitch Black ETB x2 $180\n');
+  assert.match(text(document.getElementById('smart-add-preview-list').innerHTML), /→ ETBs/);
+  assert.equal(document.getElementById('cmd-add-input').value, '', 'the bar is left empty');
+  assert.deepEqual(counts(app), quiet, 'nothing is saved by opening it');
+  ctx.saveSmartAdd();
+  assert.deepEqual(counts(app), { ...quiet, etbs: 2 });
+});
+
+test('Add several at once: with nothing typed Smart Add opens empty and cannot save', async () => {
+  const { ctx, document } = await fresh();
+  document.getElementById('cmd-add-input').value = '   ';
+  document.getElementById('modal-smart-add').dataset.dirty = '0';
+  ctx.cmdAddSeveral();
+  assert.equal(document.getElementById('modal-smart-add').dataset.dirty, '0', 'nothing to lose, so closing it does not ask');
+  assert.equal(document.getElementById('smart-add-input').value, '');
+  assert.equal(document.getElementById('smart-add-save-btn').disabled, true);
 });

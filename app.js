@@ -7677,7 +7677,7 @@ document.addEventListener('click', function(e) {
 let smartAddParsed = [];
 let smartAddMode = null; // null | 'slab' | 'single' - biases the modal UI
 
-function openSmartAdd(mode) {
+function openSmartAdd(mode, opts) {
   smartAddMode = (mode === 'slab' || mode === 'single') ? mode : null;
   document.getElementById('smart-add-input').value = '';
   document.getElementById('smart-add-preview').style.display = 'none';
@@ -7687,8 +7687,8 @@ function openSmartAdd(mode) {
   smartAddParsed = [];
   // Customise the modal chrome per mode so users coming from "Add Slab"
   // see slab-leading examples (and the title says "Add Slab"). Falls back
-  // to the original generic copy when invoked from the existing "Smart
-  // Add" button.
+  // to the original generic copy when no mode is given, which is how the Add
+  // bar's "Add several at once" button opens it (cmdAddSeveral).
   const titleEl   = document.querySelector('#modal-smart-add h3');
   const helpEl    = document.getElementById('smart-add-help');
   const inputEl   = document.getElementById('smart-add-input');
@@ -7740,7 +7740,7 @@ function openSmartAdd(mode) {
         ? 'Eevee 173 EN NM $9\nCharmander 44 sealed EN $30\nPikachu V JP NM x3 $45'
         : 'Eevee 173 EN NM $9\nCharmander 44 sealed EN $30\nEevee 173 TAG 10 cert L6786028 rank 10th $81\nPSA 9 Bulbasaur 143 #119569490 $77';
   }
-  openModal('modal-smart-add');
+  openModal('modal-smart-add', opts);
   setTimeout(() => inputEl && inputEl.focus(), 100);
 }
 
@@ -8727,6 +8727,20 @@ function cmdAddPreview() {
       '<span class="cmd-result-badge badge ' + typeCls + '">' + typeLabel + '</span>' +
     '</div>' +
     '<div class="cmd-hint" style="border-top:none;padding-top:4px"><span style="color:var(--accent)">↵ Enter to save</span></div>';
+}
+
+// "Add several at once" (v4.12, PKMN-82): the Add tab's way into Smart Add, one item per line. The dialog opens first and the bar closes under it, for the
+// reason given in _cmdFindOpenCard. A line already typed in the bar goes along as the first line, and the dialog is flagged as unsaved after it opens (opening
+// resets the flag, and only typing sets it), so closing it asks before dropping that line.
+function cmdAddSeveral() {
+  const draft = document.getElementById('cmd-add-input').value.trim();
+  openSmartAdd(null, { trigger: _cmdOpener || undefined });
+  if (draft) {
+    document.getElementById('smart-add-input').value = draft + '\n';
+    document.getElementById('modal-smart-add').dataset.dirty = '1';
+    previewSmartAdd();
+  }
+  closeCmdBar();
 }
 
 async function cmdAddKey(e) {

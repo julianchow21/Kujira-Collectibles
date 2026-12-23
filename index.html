@@ -42,7 +42,7 @@
   Sentry.init({
     dsn: DSN,
     environment: 'production',
-    release: 'kujira-collectibles@4.11',
+    release: 'kujira-collectibles@4.12',
     // Sample 10 % of page loads for performance tracing - keeps quota low
     tracesSampleRate: 0.1,
     // Suppress noise that is not actionable. ResizeObserver warnings are pure
@@ -78,7 +78,7 @@
 <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js" integrity="sha384-/TQbtLCAerC3jgaim+N78RZSDYV7ryeoBCVqTuzRrFec2akfBkHS7ACQ3PQhvMVi" crossorigin="anonymous"></script>
 <!-- Geist is self-hosted (Assets/fonts, the @font-face rules sit at the top of styles.css). Only the sans is preloaded: it is on screen at first paint, Geist Mono is not. -->
 <link rel="preload" href="Assets/fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="styles.css?v=4.11">
+<link rel="stylesheet" href="styles.css?v=4.12">
 </head>
 <body>
 
@@ -277,7 +277,7 @@
       <span class="kjr-sync-dot" aria-hidden="true"></span>
       <span class="kjr-sync-text">
         <span class="kjr-sync-line1" id="sync-label">Not synced yet</span>
-        <span class="kjr-sync-line2"><span id="sync-ago"></span><span id="app-ver" title="Build version. Compare this on your local file vs the live site to see whether a deploy is pending.">v4.11 (23 Dec)</span></span>
+        <span class="kjr-sync-line2"><span id="sync-ago"></span><span id="app-ver" title="Build version. Compare this on your local file vs the live site to see whether a deploy is pending.">v4.12 (23 Dec)</span></span>
       </span>
     </button>
     <span class="sr-only" id="sync-live" role="status"></span>
@@ -1422,6 +1422,7 @@
         <span class="cmd-kbd">↵ to add</span>
       </div>
       <div class="cmd-preview" id="cmd-add-preview"></div>
+      <div class="cmd-add-more"><button type="button" class="btn" id="cmd-add-several" onclick="cmdAddSeveral()">Add several at once</button></div>
       <div class="cmd-hint">
         <span>Singles: <kbd class="cmd-kbd">Name Lang $price cost $X</kbd></span>
         <span>Slabs: <kbd class="cmd-kbd">PSA/TAG/CGC grade Name #cert $price</kbd></span>
@@ -2215,12 +2216,12 @@ The full written guide is on Journal: [**Kujira User Guide**](https://kujira-jou
 </div>
 
 
-<script src="app.js?v=4.11"></script>
-<script src="features.js?v=4.11"></script>
-<script src="dealer-money.js?v=4.11"></script>
-<script src="dealer-desk.js?v=4.11"></script>
-<script src="dealer-ui.js?v=4.11"></script>
-<script src="dealer-store.js?v=4.11"></script>
-<script src="dealer-production-ui.js?v=4.11"></script>
+<script src="app.js?v=4.12"></script>
+<script src="features.js?v=4.12"></script>
+<script src="dealer-money.js?v=4.12"></script>
+<script src="dealer-desk.js?v=4.12"></script>
+<script src="dealer-ui.js?v=4.12"></script>
+<script src="dealer-store.js?v=4.12"></script>
+<script src="dealer-production-ui.js?v=4.12"></script>
 </body>
 </html>

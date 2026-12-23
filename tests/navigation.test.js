@@ -831,7 +831,7 @@ test('css: the nav scrolls on its own and the footer stays, the footer is a card
   assert.match(shellRules, /\.topbar\[data-sync="error"\] #sync-indicator:hover/, 'an error reads as clickable on hover and focus');
   assert.match(shellRules, /\.topbar #settings-btn\{position:relative;flex:none;width:36px;height:36px;/);
   assert.match(shellRules, /\.topbar \.nav-dd-menu\.dd-right\{top:auto;bottom:calc\(100% \+ 17px\);left:auto;right:-9px\}/, 'the menu opens upward from the sidebar footer');
-  assert.match(shellRules, /\.topbar \.nav-dd-menu\.dd-right\{min-width:208px;max-height:calc\(100vh - 96px\);overflow-y:auto;/, 'and scrolls inside itself when the window is short');
+  assert.match(shellRules, /\.topbar \.nav-dd-menu\.dd-right\{min-width:208px;max-height:calc\(var\(--kjr-vh\) - 96px\);overflow-y:auto;/, 'and scrolls inside itself when the window is short');
 });
 
 test('css: the rail is 64px with centred items, labels, counts and footer text hidden, group labels as separators, and a menu that opens to the right', () => {
@@ -842,7 +842,7 @@ test('css: the rail is 64px with centred items, labels, counts and footer text h
   assert.match(rail, /\.kjr-side-label,\.kjr-kbd\{display:none\}/);
   assert.match(rail, /\.kjr-sync-text\{display:none\}/);
   assert.match(rail, /\.kjr-nav-label\{width:24px;height:1px;[^}]*background:var\(--border2\);font-size:0;/, 'a thin separator, the words stay for assistive tech');
-  assert.match(rail, /\.topbar \.nav-dd-menu\.dd-right\{top:auto;bottom:-6px;left:calc\(100% \+ 18px\);right:auto;max-height:calc\(100vh - 16px\)\}/, 'beside the rail it has the whole window height to scroll in');
+  assert.match(rail, /\.topbar \.nav-dd-menu\.dd-right\{top:auto;bottom:-6px;left:calc\(100% \+ 18px\);right:auto;max-height:calc\(var\(--kjr-vh\) - 16px\)\}/, 'beside the rail it has the whole window height to scroll in');
   assert.match(rail, /\.nav\{[^}]*scrollbar-width:none\}/);
 });
 
@@ -1110,8 +1110,8 @@ test('css: with the top bar gone the sticky offsets are zero on desktop and the 
   assert.match(css, /\.tbl-wrap thead\{position:sticky;top:env\(safe-area-inset-top\);z-index:5;/);
   assert.match(css, /@media\(max-width:1000px\)\{\.tbl-wrap thead\{top:0\}\}/);
   assert.match(css, /#kjr-inspector\{position:fixed;top:env\(safe-area-inset-top\);right:0;bottom:0;z-index:120;/);
-  assert.match(css, /\.dealer-production-list\{position:sticky;top:calc\(var\(--kjr-top-off\) \+ 12px\);max-height:calc\(100vh - 24px - var\(--kjr-top-off\)\);/);
-  assert.match(css, /\.guide-toc\{position:sticky;top:calc\(var\(--kjr-top-off\) \+ 24px\);max-height:calc\(100vh - var\(--kjr-top-off\) - 48px\);/);
+  assert.match(css, /\.dealer-production-list\{position:sticky;top:calc\(var\(--kjr-top-off\) \+ 12px\);max-height:calc\(var\(--kjr-vh\) - 24px - var\(--kjr-top-off\)\);/);
+  assert.match(css, /\.guide-toc\{position:sticky;top:calc\(var\(--kjr-top-off\) \+ 24px\);max-height:calc\(var\(--kjr-vh\) - var\(--kjr-top-off\) - 48px\);/);
   assert.equal((css.match(/scroll-margin-top:calc\(var\(--kjr-top-off\) \+ 24px\)/g) || []).length, 2, 'the guide headings');
   // the only places that still know the phone header is 56px: the variable and the header itself
   assert.equal((css.match(/calc\(56px \+ env\(safe-area-inset-top\)\)/g) || []).length, 2, '--kjr-top-off and the header height');

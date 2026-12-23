@@ -132,10 +132,10 @@ html.light{
   /* Drawn slab frames (light): the ring's glints follow the page, a white edge on a pale ground needs a darker shade beside it. Labels and holders do not change. */
   --slab-glass-edge:var(--slab-case-bd);--slab-glass-a:rgba(255,255,255,0.7);--slab-glass-b:rgba(255,255,255,0);--slab-glass-hi:rgba(255,255,255,1);--slab-glass-lo:rgba(0,0,0,0.26);
 }
-body{font-family:var(--font-sans);font-variant-numeric:tabular-nums;background:var(--bg);color:var(--text);min-height:100vh;font-size:14px;line-height:1.5;transition:background 0.2s,color 0.2s}
-/* Light-theme iOS standalone PWA: the status-bar clock/battery render dark on
-   the light --bg unless we scrim the notch strip. env() is 0 on desktop and
-   non-standalone, so this is a no-op there. */
+body{font-family:var(--font-sans);font-variant-numeric:tabular-nums;background:var(--bg);color:var(--text);min-height:100vh;min-height:100dvh;font-size:14px;line-height:1.5;transition:background 0.2s,color 0.2s}
+/* Light-theme iOS standalone PWA: a Home Screen icon added before v4.10 still runs with the black-translucent status bar, where the clock is
+   white and the page goes under it, so the notch strip is scrimmed. An icon added since has a status bar of its own: env() is 0 there, as it is
+   on desktop and in a browser tab, so this is a no-op. */
 html.light body::before{content:"";position:fixed;top:0;left:0;right:0;height:env(safe-area-inset-top);background:rgba(20,25,40,.85);z-index:101;pointer-events:none}
 /* Dark theme at 601px and wider (an iPad with the rail or the sidebar): the shell paints its own strip under the status bar and the page did not, so rows that
    scrolled up under the clock showed through it (iPad pass, v3.85). A fixed strip in the page colour sits under the shell (z-index 99, the shell is 100). It is
@@ -299,7 +299,7 @@ select.filter-sel:focus{outline:none;border-color:var(--accent)}
 .overlay{display:none;position:fixed;inset:0;background:var(--backdrop);z-index:200;align-items:center;justify-content:center;padding:20px}
 .overlay.open{display:flex}
 /* v3.83: a modal dialog scrolls itself by default, and a focus into its off-screen start-state box scrolled it and cancelled the slide. Clip, never scroll (hidden first for iOS before 16). Same on the four other dialog wrappers below. */
-dialog.overlay{border:none;background:transparent;padding:20px;max-width:none;max-height:none;width:100vw;height:100vh;align-items:center;justify-content:center;margin:0;position:fixed;inset:0;overflow:hidden;overflow:clip}
+dialog.overlay{border:none;background:transparent;padding:20px;max-width:none;max-height:none;width:100vw;height:100vh;height:100dvh;align-items:center;justify-content:center;margin:0;position:fixed;inset:0;overflow:hidden;overflow:clip}
 dialog.overlay[open]{display:flex}
 dialog.overlay::backdrop{background:var(--backdrop);transition:background 0.22s ease}
 @starting-style{dialog.overlay[open]::backdrop{background:rgba(0,0,0,0)}}
@@ -1034,7 +1034,7 @@ th.col-drag-over{outline:2px solid var(--accent);outline-offset:-2px}
 .metric{position:relative}
 
 /* COMMAND BAR */
-dialog.cmd-overlay{border:none;background:transparent;padding:0;padding-top:80px;max-width:none;max-height:none;width:100vw;height:100vh;margin:0;position:fixed;inset:0;align-items:flex-start;justify-content:center}
+dialog.cmd-overlay{border:none;background:transparent;padding:0;padding-top:80px;max-width:none;max-height:none;width:100vw;height:100vh;height:100dvh;margin:0;position:fixed;inset:0;align-items:flex-start;justify-content:center}
 dialog.cmd-overlay[open]{display:flex}
 dialog.cmd-overlay::backdrop{background:var(--backdrop)}
 .cmd-box{background:var(--bg2);color:var(--text);border:1px solid var(--border2);border-radius:var(--radius-lg);width:100%;max-width:620px;box-shadow:var(--shadow-lg);overflow:hidden}
@@ -1126,7 +1126,7 @@ dialog.cmd-overlay::backdrop{background:var(--backdrop)}
 /* VERSION HISTORY. v3.84: nothing here may be wider than the dialog, at 320 the foot's input (its own width, 20 characters) pushed Save Version
    40px out of the box and the dialog scrolled sideways. The input shrinks (min-width:0) and a long version name wraps (min-width:0 on the
    flex child it sits in, overflow-wrap). The wrapper clips, never scrolls, like the five other dialog wrappers (v3.83): the list inside is the one that scrolls. */
-dialog.ver-overlay{border:none;background:transparent;padding:20px;max-width:none;max-height:none;width:100vw;height:100vh;margin:0;position:fixed;inset:0;align-items:center;justify-content:center;overflow:hidden;overflow:clip}
+dialog.ver-overlay{border:none;background:transparent;padding:20px;max-width:none;max-height:none;width:100vw;height:100vh;height:100dvh;margin:0;position:fixed;inset:0;align-items:center;justify-content:center;overflow:hidden;overflow:clip}
 dialog.ver-overlay[open]{display:flex}
 dialog.ver-overlay::backdrop{background:var(--backdrop)}
 .ver-modal{background:var(--bg2);border:1px solid var(--border);border-radius:var(--radius-lg);width:100%;max-width:var(--modal-sm);max-height:80vh;display:flex;flex-direction:column}
@@ -1264,7 +1264,7 @@ tr.recent-add{background:linear-gradient(90deg, color-mix(in srgb, var(--accent)
 
 /* ── GUIDE PAGE (in-app user guide rendered from markdown) ── */
 .guide-wrap{display:grid;grid-template-columns:240px 1fr;gap:24px;align-items:flex-start;max-width:1200px;margin:0 auto}
-.guide-toc{position:sticky;top:calc(var(--kjr-top-off) + 24px);max-height:calc(100vh - var(--kjr-top-off) - 48px);overflow-y:auto;padding:16px 12px;background:var(--bg2);border:1px solid var(--border);border-radius:var(--radius-lg);font-size:12px}
+.guide-toc{position:sticky;top:calc(var(--kjr-top-off) + 24px);max-height:calc(var(--kjr-vh) - var(--kjr-top-off) - 48px);overflow-y:auto;padding:16px 12px;background:var(--bg2);border:1px solid var(--border);border-radius:var(--radius-lg);font-size:12px}
 .guide-toc-title{font-size:12px;color:var(--text3);font-weight:500;margin-bottom:8px;padding:0 4px}
 .guide-toc a{display:block;padding:5px 8px;color:var(--text2);text-decoration:none;border-radius:4px;line-height:1.4;transition:background 0.1s,color 0.1s;border-left:2px solid transparent}
 .guide-toc a:hover{background:var(--bg3);color:var(--text)}
@@ -1451,7 +1451,7 @@ html.auth-gated #kjr-auth-gate{visibility:visible}
   .kjr-pill-pending{--kjr-pill-dot:var(--pill-pending-fg)}
   .kjr-pill-received{--kjr-pill-dot:var(--pill-received-fg)}
   .kjr-row-actions{display:inline-flex;gap:4px}
-  dialog.kjr-modal-back{border:none;background:transparent;padding:20px;max-width:none;max-height:none;width:100vw;height:100vh;margin:0;position:fixed;inset:0;align-items:center;justify-content:center;overflow:hidden;overflow:clip}
+  dialog.kjr-modal-back{border:none;background:transparent;padding:20px;max-width:none;max-height:none;width:100vw;height:100vh;height:100dvh;margin:0;position:fixed;inset:0;align-items:center;justify-content:center;overflow:hidden;overflow:clip}
   dialog.kjr-modal-back[open]{display:flex}
   dialog.kjr-modal-back::backdrop{background:var(--backdrop)}
   /* Flex column with a scrollable middle so the header (with its close button)
@@ -1476,7 +1476,7 @@ html.auth-gated #kjr-auth-gate{visibility:visible}
     .kjr-modal-actions{flex-direction:column-reverse}
     .kjr-modal-actions .btn{width:100%;justify-content:center;min-height:44px}
   }
-dialog.kjr-confirm-back{border:none;background:transparent;padding:20px;max-width:none;max-height:none;width:100vw;height:100vh;margin:0;position:fixed;inset:0;align-items:center;justify-content:center;overflow:hidden;overflow:clip}
+dialog.kjr-confirm-back{border:none;background:transparent;padding:20px;max-width:none;max-height:none;width:100vw;height:100vh;height:100dvh;margin:0;position:fixed;inset:0;align-items:center;justify-content:center;overflow:hidden;overflow:clip}
 dialog.kjr-confirm-back[open]{display:flex}
 dialog.kjr-confirm-back::backdrop{background:var(--backdrop)}
 .kjr-confirm-box{background:var(--bg2);border:1px solid var(--border2);border-radius:var(--radius-lg);width:min(380px,92vw);max-height:88vh;overflow-y:auto;box-shadow:var(--shadow-lg)}
@@ -1489,7 +1489,7 @@ dialog.kjr-confirm-back::backdrop{background:var(--backdrop)}
   .kjr-confirm-actions{flex-direction:column-reverse}
   .kjr-confirm-actions .btn{width:100%;justify-content:center}
 }
-dialog.kjr-complete-back{border:none;background:transparent;padding:20px;max-width:none;max-height:none;width:100vw;height:100vh;margin:0;position:fixed;inset:0;align-items:center;justify-content:center;overflow:hidden;overflow:clip}
+dialog.kjr-complete-back{border:none;background:transparent;padding:20px;max-width:none;max-height:none;width:100vw;height:100vh;height:100dvh;margin:0;position:fixed;inset:0;align-items:center;justify-content:center;overflow:hidden;overflow:clip}
 dialog.kjr-complete-back[open]{display:flex}
 dialog.kjr-complete-back::backdrop{background:var(--backdrop)}
 .kjr-complete-modal{background:var(--bg2);border:1px solid var(--border);border-radius:var(--radius-lg);width:100%;max-width:var(--modal-lg);max-height:90vh;display:flex;flex-direction:column}
@@ -1719,7 +1719,7 @@ html.dealer-preview-only #page-dealer{display:block!important}
 .dealer-production-local{display:inline-flex;padding:3px 7px;border:1px solid var(--amber);border-radius:999px;color:var(--amber);font-size:10px;font-weight:650;letter-spacing:.03em;text-transform:uppercase}
 .dealer-production-layout{display:grid;grid-template-columns:minmax(220px,300px) minmax(0,1fr);gap:14px;align-items:start}
 .dealer-production-list,.dealer-production-section,.dealer-production-pending{padding:14px;border:1px solid var(--border);border-radius:var(--radius-lg);background:var(--bg2)}
-.dealer-production-list{position:sticky;top:calc(var(--kjr-top-off) + 12px);max-height:calc(100vh - 24px - var(--kjr-top-off));overflow:auto;min-width:0}
+.dealer-production-list{position:sticky;top:calc(var(--kjr-top-off) + 12px);max-height:calc(var(--kjr-vh) - 24px - var(--kjr-top-off));overflow:auto;min-width:0}
 .dealer-production-list-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px}
 .dealer-production-list h2,.dealer-production-section h2{margin:0;font-size:15px}
 .dealer-production-picker{display:flex;flex-direction:column;gap:5px;margin-bottom:12px;color:var(--text3);font-size:11px;font-weight:650}
@@ -2552,7 +2552,7 @@ body{padding-left:var(--kjr-side-w)}
 .kjr-dd-sync-sub{font-size:12px;color:var(--text3)}
 /* The Settings menu opens upward from the footer on the sidebar, to the right of the rail, and under the button on a
    phone. It scrolls inside itself when the window is too short for it, so it is never cut off by the viewport. */
-.topbar .nav-dd-menu.dd-right{min-width:208px;max-height:calc(100vh - 96px);overflow-y:auto;overscroll-behavior:contain}
+.topbar .nav-dd-menu.dd-right{min-width:208px;max-height:calc(var(--kjr-vh) - 96px);overflow-y:auto;overscroll-behavior:contain}
 
 /* The rail's tooltip (one element, features.js kjrNavTipInstall). Fixed, because the nav scrolls and would clip a child. */
 .kjr-tip{position:fixed;z-index:9000;max-width:260px;padding:6px 10px;border:1px solid var(--border2);border-radius:8px;background:var(--bg4);color:var(--text);font-size:13px;font-weight:500;line-height:18px;white-space:nowrap;box-shadow:var(--shadow-md);pointer-events:none;opacity:0;transform:translateX(-4px);transition:opacity 0.16s ease-out,transform 0.16s ease-out}
@@ -2614,7 +2614,7 @@ body{padding-left:var(--kjr-side-w)}
   .topbar-actions{flex-direction:column;gap:0;padding:0;border:0;background:transparent}
   #sync-indicator{flex:none;align-self:center;justify-content:center;width:36px;height:28px;margin:0;padding:0;border-radius:9px}
   .kjr-sync-text{display:none}
-  .topbar .nav-dd-menu.dd-right{top:auto;bottom:-6px;left:calc(100% + 18px);right:auto;max-height:calc(100vh - 16px)}
+  .topbar .nav-dd-menu.dd-right{top:auto;bottom:-6px;left:calc(100% + 18px);right:auto;max-height:calc(var(--kjr-vh) - 16px)}
 }
 @media (min-width: 1280px) and (max-width: 1599px){
   body.kjr-insp-open{--kjr-side-w:calc(64px + env(safe-area-inset-left))}
@@ -2635,7 +2635,7 @@ body{padding-left:var(--kjr-side-w)}
   body.kjr-insp-open .topbar-actions{flex-direction:column;gap:0;padding:0;border:0;background:transparent}
   body.kjr-insp-open #sync-indicator{flex:none;align-self:center;justify-content:center;width:36px;height:28px;margin:0;padding:0;border-radius:9px}
   body.kjr-insp-open .kjr-sync-text{display:none}
-  body.kjr-insp-open .topbar .nav-dd-menu.dd-right{top:auto;bottom:-6px;left:calc(100% + 18px);right:auto;max-height:calc(100vh - 16px)}
+  body.kjr-insp-open .topbar .nav-dd-menu.dd-right{top:auto;bottom:-6px;left:calc(100% + 18px);right:auto;max-height:calc(var(--kjr-vh) - 16px)}
 }
 
 /* ── Rail on a short window, 601px to 1279px wide and 500px tall or less (a phone on its side) ──
@@ -2674,7 +2674,7 @@ body{padding-left:var(--kjr-side-w)}
   .kjr-sync-dot.kjr-sync-mirror{display:block;position:absolute;top:8px;right:8px;box-shadow:0 0 0 2px var(--bg2)}
   .kjr-dd-sync{display:flex}
   .kjr-dd-sync+.nav-dd-section{margin-top:4px}
-  .topbar .nav-dd-menu.dd-right{max-height:calc(100vh - 80px - env(safe-area-inset-top))}
+  .topbar .nav-dd-menu.dd-right{max-height:calc(var(--kjr-vh) - 80px - env(safe-area-inset-top))}
 }
 
 /* ── Bottom tab bar, 600px and below ── */

@@ -1,9 +1,10 @@
 'use strict';
-// The band at the top of the phone (21/10/2026): Julian saw the Overview header "shaded, as if misaligned" on an installed iPhone PWA in the dark theme.
-// The page goes under the status bar there (apple-mobile-web-app-status-bar-style is black-translucent, viewport-fit=cover), so whatever the page paints
-// in the top 59px or so is what the strip is. The audit found one colour, --bg, from the top of the screen to the hairline under the header, in the
-// pane and in the stylesheet. Nothing here changes it. These tests pin that audit, so a token change that leaves the meta, the manifest or the header
-// behind fails here instead of showing up as a band on a phone. The tests read the files as text, the harness has no layout engine.
+// The band at the top of the phone (PKMN-51). Julian saw the Overview header "shaded, as if misaligned" on an installed iPhone app in the dark theme
+// (21/10/2026). The page colours were right all along: his screenshot of 23/12/2026 shows the header's own text blurred and faded. Since iOS 26 the system
+// blurs the top of a Home Screen app that runs under the clock (apple-mobile-web-app-status-bar-style black-translucent). v4.10 drops that tag, so iOS
+// colours the status bar from the header, which it only does for a sticky or fixed, full-width, solid box at the top of the page. These tests pin the
+// missing tag, that box, the one page colour, and the heights that would overshoot the screen without the tag. They read the files as text, the harness
+// has no layout engine and nothing here can show the iOS blur itself.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -33,8 +34,20 @@ test('header band: the theme-color meta, the manifest and the theme switch all a
   assert.notEqual(tokenIn(darkBlock, 'sidebar'), DARK);
 });
 
-test('header band: the page goes under the status bar, so the page must paint the strip: the status bar style, viewport-fit and the safe-area padding', () => {
-  assert.match(html, /<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">/);
+test('header band: no full-height box is taller than the visible screen (100vh still counts the status bar in the installed app)', () => {
+  assert.match(bare, /\nbody\{[^}]*min-height:100vh;min-height:100dvh;/, 'a short page does not scroll');
+  const dialogs = bare.split('\n').filter((l) => /^\s*dialog\.[a-z-]+\{[^}]*height:100vh/.test(l));
+  assert.equal(dialogs.length, 7);
+  for (const l of dialogs) {
+    if (l.includes('dialog.sheet-overlay')) continue; // it has its own @supports rule, below
+    assert.match(l, /height:100vh;height:100dvh;/, 'a dialog ends at the bottom of the screen: ' + l.trim().slice(0, 40));
+  }
+  assert.match(bare, /@supports \(height:100dvh\)\{dialog\.sheet-overlay\{height:100dvh\}\}/);
+  assert.equal((bare.match(/calc\(100vh/g) || []).length, 1, 'only the inspector sheet keeps a calc on 100vh, as the fallback before its 100dvh');
+});
+
+test('header band: the status bar tag is gone, and the phone header is the sticky, solid, full-width box iOS colours the status bar from', () => {
+  assert.doesNotMatch(html, /<meta name="apple-mobile-web-app-status-bar-style"/, 'black-translucent brings the iOS blur back over the header');
   assert.match(html, /<meta name="viewport" content="[^"]*viewport-fit=cover/);
   assert.match(html, /<meta name="apple-mobile-web-app-capable" content="yes">/);
   const phone = bare.match(/@media \(max-width: 600px\)\{\s*\.topbar\{([^}]*)\}/);

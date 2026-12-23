@@ -2848,17 +2848,25 @@ body{padding-left:var(--kjr-side-w)}
    #kjr-auth-scene replaces the spinner and the "Checking your session" text in the loading state (the heading stays, as .sr-only, for
    screen readers and the focus move). The static whale is the fallback and the whole picture on its own: reduced motion, no WebGL, a
    failed import, a session check that ends inside 250ms. It pulses slowly, and fades out under the canvas once features.js
-   (kjrGateScene) has drawn a first frame. The canvas is transparent, so the box colour shows through it. The whale takes a 60% by 90%
-   area with object-fit: contain, the same fit the scene gives the 3D plane, so the two overlap when the whale is at rest. Tokens only. */
+   (kjrGateScene) has drawn a first frame. The canvas is transparent, so the background shows through it. The whale takes 76% of the width
+   (420px at most) by 90% of the height with object-fit: contain, the same fit the scene gives the 3D plane, so the two overlap when the
+   whale is at rest. Tokens only.
+   Full screen (v4.11): while the loading state shows, the card, its logo and its titles step aside and the scene covers the whole gate, on
+   the gradient the launch intro uses. The gate keeps its solid --bg underneath, which is the colour iOS gives the status bar. The titles are
+   still the gate's accessible name. Every other state keeps the card. */
 #kjr-auth-scene{position:relative;width:100%;height:200px;overflow:hidden;border-radius:var(--radius);background:var(--bg3);border:1px solid var(--border)}
-.kjr-auth-scene-fallback{position:absolute;left:50%;top:50%;width:60%;height:90%;transform:translate(-50%,-50%);object-fit:contain;pointer-events:none;user-select:none;animation:kjrGatePulse 2.4s ease-in-out infinite}
+.kjr-auth-scene-fallback{position:absolute;left:50%;top:50%;width:min(76%,420px);height:90%;transform:translate(-50%,-50%);object-fit:contain;pointer-events:none;user-select:none;animation:kjrGatePulse 2.4s ease-in-out infinite}
 #kjr-auth-scene canvas{position:absolute;inset:0;display:block;width:100%;height:100%;opacity:0;pointer-events:none;transition:opacity .26s ease}
 #kjr-auth-scene canvas.kjr-in{opacity:1}
 #kjr-auth-scene.kjr-scene-live .kjr-auth-scene-fallback{animation:kjrGateFallbackOut .26s ease forwards}
 @keyframes kjrGatePulse{0%,100%{opacity:.55}50%{opacity:1}}
 @keyframes kjrGateFallbackOut{from{opacity:.8}to{opacity:0}}
-/* A short landscape phone: the box gives some of its height back so the loading card still fits the screen */
+/* A short landscape phone: the box gives some of its height back so the loading card still fits the screen (only without :has, see below) */
 @media (max-height:480px){#kjr-auth-scene{height:112px}}
+#kjr-auth-gate:has(#kjr-auth-loading:not([hidden])){background-image:linear-gradient(160deg,var(--bg) 0%,var(--bg3) 100%)}
+#kjr-auth-gate:has(#kjr-auth-loading:not([hidden])) .kjr-auth-card{padding:0;border:0;border-radius:0;background:none;box-shadow:none}
+#kjr-auth-gate:has(#kjr-auth-loading:not([hidden])) :is(.kjr-auth-logo,.kjr-auth-kicker,#kjr-auth-title){display:none}
+#kjr-auth-gate:has(#kjr-auth-loading:not([hidden])) #kjr-auth-scene{position:absolute;inset:0;width:auto;height:auto;border:0;border-radius:0;background:none}
 @media (prefers-reduced-motion:reduce){
   .kjr-auth-scene-fallback{animation:none;opacity:.9}
   #kjr-auth-scene.kjr-scene-live .kjr-auth-scene-fallback{animation:none;opacity:0}

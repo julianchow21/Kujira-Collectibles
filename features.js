@@ -7454,8 +7454,8 @@ function kjrInspectBindRows() {
    Start: the loading state must still be showing 250ms after it appeared, prefers-reduced-motion must not be set and WebGL must
    exist (a throwaway canvas probe whose context is released at once, before anything is fetched). Then three.js is imported (4s ceiling, the URL the intro uses, so
    sw.js already precaches it) and the whale image is loaded. The scene is orthographic and measured in CSS pixels: the whale on a
-   plane (60% of the box width and 90% of its height at most, aspect kept) bobbing 6px on a 3.2s sine with a 2 degree tilt, an
-   accent glow sprite behind it that breathes, and 40 foil motes in the accent and the whale's pastels drifting up and wrapping.
+   plane (76% of the box width, 420px and 90% of its height at most, aspect kept) bobbing 6px on a 3.2s sine with a 2 degree tilt, an
+   accent glow sprite behind it that breathes, and foil motes (40, more on a bigger box, 140 at most) in the accent and the whale's pastels drifting up and wrapping.
    The canvas fades in over 260ms after its first frame, the static whale fades out under it.
    Stop: on any other gate state and when the gate hides. If the box is still on screen the canvas fades out for 260ms first, but
    the loading state is already display:none when either hook runs, so in practice everything is disposed on the spot: each
@@ -7465,7 +7465,11 @@ function kjrInspectBindRows() {
 var KJR_GATE_SCENE_DELAY_MS = 250;   // the loading state must still show this long after it appeared, so a quick session check never starts a scene
 var KJR_GATE_SCENE_IMPORT_MS = 4000; // ceiling on the three.js import, past it the static whale stays
 var KJR_GATE_SCENE_FADE_MS = 260;    // canvas fade in and out, the figure the stylesheet transition uses
-var KJR_GATE_SCENE_MOTES = 40;
+var KJR_GATE_SCENE_MOTES = 40;        // the fewest, a full screen (v4.11) gets one for every KJR_GATE_SCENE_MOTE_AREA px, up to the most
+var KJR_GATE_SCENE_MOTES_MAX = 140;
+var KJR_GATE_SCENE_MOTE_AREA = 3600;
+var KJR_GATE_SCENE_WHALE_W = 0.76;    // whale width, share of the box, and its ceiling in CSS pixels (.kjr-auth-scene-fallback has the same two)
+var KJR_GATE_SCENE_WHALE_MAX_PX = 420;
 var KJR_GATE_SCENE_BOB_PX = 6;       // whale bob, amplitude in CSS pixels
 var KJR_GATE_SCENE_BOB_S = 3.2;      // and its period in seconds
 var KJR_GATE_SCENE_TILT_RAD = 2 * Math.PI / 180;
@@ -7673,7 +7677,7 @@ function kjrGateSceneBuild(THREE, img) {
     glow.renderOrder = 0;
     scene.add(glow);
 
-    var n = KJR_GATE_SCENE_MOTES;
+    var n = Math.max(KJR_GATE_SCENE_MOTES, Math.min(KJR_GATE_SCENE_MOTES_MAX, Math.round(W * H / KJR_GATE_SCENE_MOTE_AREA)));
     var pastels = light ? KJR_GATE_SCENE_PASTELS_LIGHT : KJR_GATE_SCENE_PASTELS_DARK;
     var tones = [accent].concat(pastels).map(function (hex) { var c = new THREE.Color(hex); return [c.r, c.g, c.b]; });
     var positions = R.positions = new Float32Array(n * 3);
@@ -7722,10 +7726,10 @@ function kjrGateSceneBuild(THREE, img) {
   } catch (e) { kjrGateSceneFail('error', e, true); }
 }
 
-// The whale fills at most 60% of the box width and 90% of its height, aspect kept (the stylesheet gives the static whale the same
+// The whale fills at most 76% of the box width (420px) and 90% of its height, aspect kept (the stylesheet gives the static whale the same
 // box and object-fit: contain, so the two overlap at rest). The glow is a little larger than the whale and never taller than the box.
 function kjrGateSceneFit(R) {
-  var pw = 0.6 * R.W, ph = pw / R.aspect, maxH = 0.9 * R.H;
+  var pw = Math.min(KJR_GATE_SCENE_WHALE_W * R.W, KJR_GATE_SCENE_WHALE_MAX_PX), ph = pw / R.aspect, maxH = 0.9 * R.H;
   if (ph > maxH) { ph = maxH; pw = ph * R.aspect; }
   R.whale.scale.set(pw, ph, 1);
   R.glowSize = Math.min(pw * 1.55, R.H * 1.05);

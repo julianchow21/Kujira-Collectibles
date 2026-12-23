@@ -782,7 +782,7 @@ test('gate scene: a window resize re-measures the box, resizes the renderer and 
   assert.deepEqual(renderer.sizes.at(-1), [232, 198, false]);
   assert.deepEqual([R.camera.left, R.camera.right], [-116, 116]);
   assert.equal(R.camera.projectionUpdates, 1);
-  assert.ok(Math.abs(R.whale.scale.x - 139.2) < 0.01, '60% of 232, height is not the limit');
+  assert.ok(Math.abs(R.whale.scale.x - 176.32) < 0.01, '76% of 232, height is not the limit');
   app.box.clientWidth = 0; // collapsed: ignored, never a zero-size renderer
   onResize();
   assert.deepEqual(renderer.sizes.at(-1), [232, 198, false]);
@@ -899,17 +899,39 @@ test('gate scene: forty motes drift upward, sway a little, and wrap from the top
   assert.ok(tones.has([accent.r, accent.g, accent.b].map((v) => Math.fround(v).toFixed(4)).join(',')), 'and the accent (the dark token) is one of them');
 });
 
-test('gate scene: the whale keeps its aspect and the 60% by 90% fit, for a wide image and a tall one', async () => {
+test('gate scene: the whale keeps its aspect and the 76% (420px at most) by 90% fit, for a wide image and a tall one', async () => {
   const app = await sceneApp();
   await showLoadingAndStart(app);
   const R = state(app).res;
   R.aspect = 2; // twice as wide as tall
   app.ctx.kjrGateSceneFit(R);
-  assert.ok(Math.abs(R.whale.scale.x - 213.6) < 0.01 && Math.abs(R.whale.scale.y - 106.8) < 0.01, 'width 60% of the box, height from the aspect');
+  assert.ok(Math.abs(R.whale.scale.x - 270.56) < 0.01 && Math.abs(R.whale.scale.y - 135.28) < 0.01, 'width 76% of the box, height from the aspect');
   R.aspect = 0.5; // tall
   app.ctx.kjrGateSceneFit(R);
   assert.ok(Math.abs(R.whale.scale.y - 178.2) < 0.01 && Math.abs(R.whale.scale.x - 89.1) < 0.01, 'capped at 90% of the height, width from the aspect');
   assert.ok(R.glowSize <= R.H * 1.05 + 1e-9);
+  R.W = 1440; R.H = 900; R.aspect = 1; // a desktop window
+  app.ctx.kjrGateSceneFit(R);
+  assert.equal(R.whale.scale.x, 420, 'and never wider than 420px');
+  assert.match(css, /\n\.kjr-auth-scene-fallback\{[^}]*width:min\(76%,420px\);height:90%;/, 'the static whale takes the same size');
+});
+
+test('gate scene: the loading state is full screen, whale and background only, and every other state keeps the card (v4.11)', () => {
+  const on = '#kjr-auth-gate:has(#kjr-auth-loading:not([hidden]))';
+  const rule = (sel) => { const at = css.indexOf('\n' + sel + '{'); assert.ok(at > 0, sel); return css.slice(at + sel.length + 2, css.indexOf('}', at)); };
+  assert.match(rule(on), /^background-image:linear-gradient\(160deg,var\(--bg\) 0%,var\(--bg3\) 100%\)$/, 'the intro gradient over the gate, whose solid --bg stays for the iOS status bar');
+  assert.match(rule(on + ' .kjr-auth-card'), /border:0;.*background:none;box-shadow:none/, 'no card');
+  assert.equal(rule(on + ' :is(.kjr-auth-logo,.kjr-auth-kicker,#kjr-auth-title)'), 'display:none', 'no small logo and no titles');
+  assert.match(rule(on + ' #kjr-auth-scene'), /^position:absolute;inset:0;width:auto;height:auto;border:0;border-radius:0;background:none$/, 'the scene is the screen');
+  assert.ok(css.indexOf(on + ' #kjr-auth-scene') > css.indexOf('@media (max-height:480px){#kjr-auth-scene{height:112px}}'), 'after the short-screen rule it replaces');
+  assert.match(css, /\n\.kjr-auth-card\{[^}]*background:var\(--bg2\);border:1px solid var\(--border2\)/, 'the sign-in form still has its card');
+});
+
+test('gate scene: a bigger box gets more motes, 140 at most, a small one keeps forty', async () => {
+  const src = featSrc.slice(featSrc.indexOf('/* ===== Sign-in gate whale drift (v3.81) ====='));
+  assert.match(src, /var n = Math\.max\(KJR_GATE_SCENE_MOTES, Math\.min\(KJR_GATE_SCENE_MOTES_MAX, Math\.round\(W \* H \/ KJR_GATE_SCENE_MOTE_AREA\)\)\);/);
+  const count = (w, h) => Math.max(40, Math.min(140, Math.round(w * h / 3600)));
+  assert.deepEqual([count(356, 198), count(402, 812), count(1440, 900)], [40, 91, 140]);
 });
 
 // ── the intro is not touched ────────────────────────────────────────────────────────────────────────────────────────────

@@ -8880,9 +8880,12 @@ function cmdSellSearch() {
     : 'costPrice';
   const _cmdSellSortByCost = (arr, table) => {
     const field = _cmdSellCostField(table);
+    // A row of several boxes shows one box's cost, so it sorts by that.
+    const shown = i => table === 'boosterBoxes' && _kjrSaleAvailableQty(table, i) > 1
+      ? kjrSealedUnitCosts(i, table)[0] : parseFloat(i[field]);
     return arr.slice().sort((a, b) => {
-      const ca = parseFloat(a[field]);
-      const cb = parseFloat(b[field]);
+      const ca = shown(a);
+      const cb = shown(b);
       const va = isNaN(ca) ? -Infinity : ca;
       const vb = isNaN(cb) ? -Infinity : cb;
       return vb - va;
@@ -8927,11 +8930,15 @@ function renderCmdSellResults() {
         : isSealed
           ? '<span class="badge b-sealed">Sealed</span>'
           : (i.type === 'sealed' ? '<span class="badge b-sealed">Sealed</span>' : '<span class="badge b-raw">Raw</span>');
+      const boxQty = i._table === 'boosterBoxes' ? _kjrSaleAvailableQty(i._table, i) : 0;
+      const boxCost = boxQty > 1 ? kjrSealedUnitCosts(i, i._table)[0] : 0;
       const meta = isSlab
         ? [(i.certNo ? '#' + i.certNo : ''), (i.rank||''), 'Cost: ' + (i.costPrice ? 'S$'+i.costPrice : '-')].filter(Boolean).join(' · ')
         : isSealed
           ? (i._table === 'boosterPacks'
               ? ['Qty: '+(i.qty||1)+' packs', 'Cost: S$'+(i.unitPrice||'-')+'/pack'].join(' · ')
+              : boxQty > 1
+              ? ['Qty: '+boxQty+' boxes', 'Cost: S$'+(boxCost ? (Number.isInteger(boxCost) ? boxCost : boxCost.toFixed(2)) : '-')+'/box'].join(' · ')
               : ['Status: '+(i.status||''), 'Cost: S$'+(i.totalPrice||'-')].join(' · '))
           : [(i.language||''), (i.condition||''), 'Qty: '+(i.qty||1), 'Cost: '+(i.costPrice ? 'S$'+i.costPrice : '-')].join(' · ');
       // Show how many units are already staged. Singles match by group (any
@@ -8980,6 +8987,9 @@ function cmdSingleGroupKey(i) {
 // most conservative profit and the cheaper stock stays on the books.
 function cmdLineCost(line, n) {
   const want = (n == null) ? line.qty : n;
+  if (Array.isArray(line.unitCosts)) {
+    return line.unitCosts.slice(0, want).reduce((s, c) => s + Math.round(c * 100), 0) / 100;
+  }
   if (line._table === 'slabs' || !Array.isArray(line.lots)) {
     return (line.costPrice || 0) * want;
   }
@@ -9004,9 +9014,23 @@ function _kjrSaleRowReview(table, row) {
 
 function _kjrSaleAvailableQty(table, row) {
   if (!row || !kjrIsActiveStatus(table, row.status || 'Available')) return 0;
-  if (table !== 'singles' && table !== 'boosterPacks') return 1;
+  if (table !== 'singles' && table !== 'boosterBoxes' && table !== 'boosterPacks') return 1;
   const qty = row.qty == null || row.qty === '' ? 1 : Number(row.qty);
   return Number.isSafeInteger(qty) && qty > 0 ? qty : 0;
+}
+
+// The cost of each unit still on a Booster Box or Pack row, highest first (PKMN-84). Total Price is the cost of the whole row, split to the cent.
+// With no total, each unit costs the Unit Price. A pack row whose total is out by more than rounding uses the Unit Price too, because part sales
+// before v4.13 lowered its quantity and left its total.
+function kjrSealedUnitCosts(row, table) {
+  const qty = _kjrSaleAvailableQty(table, row);
+  if (!qty) return [];
+  const cents = value => { const n = parseFloat(value); return n > 0 ? Math.round((n + Number.EPSILON) * 100) : 0; };
+  const total = cents(row.totalPrice), unit = cents(row.unitPrice);
+  const drifted = table === 'boosterPacks' && unit > 0 && Math.abs(total - unit * qty) > qty;
+  if (!total || drifted) return Array(qty).fill(unit / 100);
+  const split = kjrQtyCostSplit(total / 100, qty);
+  return Array.from({ length: qty }, (_, i) => kjrQtyCostAt(split, i));
 }
 
 // A second atomic transaction cannot safely reuse the first transaction's
@@ -9090,7 +9114,7 @@ function cmdSellAddToCart(idx) {
         price: parseFloat(picked.listPrice) > 0 ? parseFloat(picked.listPrice) : ''
       });
     }
-  } else if (picked._table === 'etbs' || picked._table === 'boosterBoxes') {
+  } else if (picked._table === 'etbs') {
     const existing = cmdSellCart.find(l => l._table === picked._table && l.id === picked.id);
     if (existing) {
       toast('That item is already in the sale'); return;
@@ -9102,21 +9126,27 @@ function cmdSellAddToCart(idx) {
         price: parseFloat(picked.carousellPrice) > 0 ? parseFloat(picked.carousellPrice) : ''
       });
     }
-  } else if (picked._table === 'boosterPacks') {
-    const existing = cmdSellCart.find(l => l._table === 'boosterPacks' && l.id === picked.id);
-    const availQty = _kjrSaleAvailableQty('boosterPacks', picked);
+  } else if (picked._table === 'boosterBoxes' || picked._table === 'boosterPacks') {
+    const isBox = picked._table === 'boosterBoxes';
+    const existing = cmdSellCart.find(l => l._table === picked._table && l.id === picked.id);
+    const unitCosts = kjrSealedUnitCosts(picked, picked._table);
+    const availQty = unitCosts.length;
     if (existing) {
       existing.availQty = availQty;
-      existing.costPrice = parseFloat(picked.unitPrice) || 0;
+      existing.unitCosts = unitCosts;
+      existing.costPrice = unitCosts[0];
       existing.name = picked.product || '';
-      if (existing.qty >= availQty) { toast('Only ' + availQty + ' packs available'); return; }
+      if (existing.qty >= availQty) {
+        toast('Only ' + availQty + ' ' + (isBox ? 'box' + (availQty === 1 ? '' : 'es') : 'pack' + (availQty === 1 ? '' : 's')) + ' available');
+        return;
+      }
       existing.qty += 1;
     } else {
       cmdSellCart.push({
-        id: picked.id, _table: 'boosterPacks', name: picked.product || '',
-        costPrice: parseFloat(picked.unitPrice) || 0,
+        id: picked.id, _table: picked._table, name: picked.product || '',
+        costPrice: unitCosts[0], unitCosts,
         availQty, qty: 1,
-        price: ''
+        price: isBox && parseFloat(picked.carousellPrice) > 0 ? parseFloat(picked.carousellPrice) : ''
       });
     }
   } else {
@@ -9226,7 +9256,7 @@ function renderCmdSellCart() {
         : isSealed
           ? '<span class="badge b-sealed">Sealed</span>'
           : (l.type === 'sealed' ? '<span class="badge b-sealed">Sealed</span>' : '<span class="badge b-raw">Raw</span>');
-      const isFixedQty = isSlab || l._table === 'etbs' || l._table === 'boosterBoxes';
+      const isFixedQty = isSlab || l._table === 'etbs';
       const qtyCtrl = isFixedQty
         ? '<span class="sell-cart-qty-fixed" title="Unique unit - one in sale">×1</span>'
         : '<div class="sell-qty">' +
@@ -9311,7 +9341,7 @@ function cmdConfirmSell() {
   for (const line of cmdSellCart) {
     if (!['singles', 'slabs', 'etbs', 'boosterBoxes', 'boosterPacks'].includes(line._table) ||
         !Number.isSafeInteger(line.qty) || line.qty < 1 ||
-        (!['singles', 'boosterPacks'].includes(line._table) && line.qty !== 1) ||
+        (!['singles', 'boosterBoxes', 'boosterPacks'].includes(line._table) && line.qty !== 1) ||
         typeof line._reviewSnapshot !== 'string' || line._reviewSnapshot !== _cmdSellReviewSnapshot(line)) {
       inventoryChanged(); return;
     }
@@ -9338,7 +9368,7 @@ function cmdConfirmSell() {
       const productName = l.name + (gradeLabel ? ' ' + gradeLabel : '') + (l.certNo ? ' #' + l.certNo : '');
       const dateAcqSlab = toDateMmmYyyy(row.datePurchased || row.dateListed || row.date || '') || '';
       planned.push({ name: l.name, productName, table: 'slabs', rowId: row.id, cost: parseFloat(row.costPrice) || 0, price, dateAcquired: dateAcqSlab });
-    } else if (l._table === 'etbs' || l._table === 'boosterBoxes') {
+    } else if (l._table === 'etbs') {
       const row = DB[l._table].find(i => i.id === l.id && kjrIsActiveStatus(l._table, i.status||''));
       if (!row || reservedUnits.has(l._table + '/' + row.id)) { inventoryChanged(); return; }
       reservedUnits.set(l._table + '/' + row.id, 1);
@@ -9346,21 +9376,19 @@ function cmdConfirmSell() {
       if (_kjrSalePendingChange(l._table, row)) return;
       const dateAcqSealed = toDateMmmYyyy(row.date || '') || '';
       planned.push({ name: l.name, productName: l.name, table: l._table, rowId: row.id, cost: parseFloat(row.totalPrice) || 0, price, dateAcquired: dateAcqSealed });
-    } else if (l._table === 'boosterPacks') {
-      const row = DB.boosterPacks.find(i => i.id === l.id && kjrIsActiveStatus('boosterPacks', i.status||''));
+    } else if (l._table === 'boosterBoxes' || l._table === 'boosterPacks') {
+      const row = DB[l._table].find(i => i.id === l.id && kjrIsActiveStatus(l._table, i.status||''));
       if (!row) { inventoryChanged(); return; }
-      if (typeof kjrDealerWriteGuard === 'function' && kjrDealerWriteGuard('boosterPacks', row, 'sell')) return;
-      if (_kjrSalePendingChange('boosterPacks', row)) return;
-      const unitCost = parseFloat(row.unitPrice) || 0;
-      const key = 'boosterPacks/' + row.id;
+      if (typeof kjrDealerWriteGuard === 'function' && kjrDealerWriteGuard(l._table, row, 'sell')) return;
+      if (_kjrSalePendingChange(l._table, row)) return;
+      const unitCosts = kjrSealedUnitCosts(row, l._table); // from the current row, not the cart line
+      const key = l._table + '/' + row.id;
       const reserved = reservedUnits.get(key) || 0;
-      const available = _kjrSaleAvailableQty('boosterPacks', row) - reserved;
-      if (l.qty > available) { inventoryChanged(); return; }
-      const take = l.qty;
-      reservedUnits.set(key, reserved + take);
-      const dateAcqBp = toDateMmmYyyy(row.date || '') || '';
-      for (let u = 0; u < take; u++) {
-        planned.push({ name: l.name, productName: l.name, table: 'boosterPacks', rowId: row.id, cost: unitCost, price, dateAcquired: dateAcqBp });
+      if (l.qty > unitCosts.length - reserved) { inventoryChanged(); return; }
+      reservedUnits.set(key, reserved + l.qty);
+      const dateAcqUnit = toDateMmmYyyy(row.date || '') || '';
+      for (let u = reserved; u < reserved + l.qty; u++) {
+        planned.push({ name: l.name, productName: l.name, table: l._table, rowId: row.id, cost: unitCosts[u], price, dateAcquired: dateAcqUnit });
       }
     } else {
       const key = l.groupKey;
@@ -9412,7 +9440,7 @@ function cmdConfirmSell() {
   const newSales = [];
   let grandProfit = 0;
   const retireSingles = {};      // rowId -> units to retire
-  const retireBoosterPacks = {}; // rowId -> units to retire
+  const retireSealed = new Map(); // table/rowId -> boxes or packs to retire and their cost in cents
   const stagedRows = new Map();
   const stageRow = (table, rowId, update) => {
     const key = table + '/' + rowId;
@@ -9441,16 +9469,22 @@ function cmdConfirmSell() {
       dateAcquired: p.dateAcquired || '',
       ...(daysHeld !== null ? { daysHeld } : {}),
       profit, margin,
-      inventoryId: p.rowId, inventoryTable: p.table
+      inventoryId: p.rowId, inventoryTable: p.table,
+      // This sale took one unit off the row, and this much off its totalPrice (PKMN-84)
+      ...(p.table === 'boosterBoxes' || p.table === 'boosterPacks' ? { inventoryCost: p.cost } : {})
     };
     kjrStampCreatedMetadata(sale, 'sales');
     newSales.push(sale);
     if (p.table === 'slabs') {
       stageRow('slabs', p.rowId, row => { row.status = 'Sold'; });
-    } else if (p.table === 'etbs' || p.table === 'boosterBoxes') {
+    } else if (p.table === 'etbs') {
       stageRow(p.table, p.rowId, row => { row.status = 'Sold'; });
-    } else if (p.table === 'boosterPacks') {
-      retireBoosterPacks[p.rowId] = (retireBoosterPacks[p.rowId] || 0) + 1;
+    } else if (p.table === 'boosterBoxes' || p.table === 'boosterPacks') {
+      const key = p.table + '/' + p.rowId;
+      const retire = retireSealed.get(key) || { table: p.table, rowId: p.rowId, units: 0, cents: 0 };
+      retire.units++;
+      retire.cents += Math.round(p.cost * 100);
+      retireSealed.set(key, retire);
     } else {
       retireSingles[p.rowId] = (retireSingles[p.rowId] || 0) + 1;
     }
@@ -9465,12 +9499,19 @@ function cmdConfirmSell() {
     });
   });
 
-  // Retire booster pack lots - decrement qty, or mark Sold when emptied.
-  Object.keys(retireBoosterPacks).forEach(rowId => {
-    stageRow('boosterPacks', rowId, row => {
-      const remaining = (parseInt(row.qty) || 1) - retireBoosterPacks[rowId];
-      if (remaining >= 1) row.qty = remaining;
-      else { row.qty = 0; row.status = 'Sold'; }
+  // Retire boxes and packs - lower qty and take their cost off the row total. An emptied box row is marked Sold and keeps the qty and
+  // total of this last lot, an emptied pack row goes to qty 0.
+  retireSealed.forEach(({ table, rowId, units, cents }) => {
+    stageRow(table, rowId, row => {
+      const remaining = _kjrSaleAvailableQty(table, row) - units;
+      if (remaining >= 1) {
+        row.qty = remaining;
+        const total = parseFloat(row.totalPrice);
+        if (total > 0) row.totalPrice = Math.max(0, Math.round((total + Number.EPSILON) * 100) - cents) / 100;
+      } else {
+        if (table === 'boosterPacks') row.qty = 0;
+        row.status = 'Sold';
+      }
     });
   });
 
@@ -10714,7 +10755,7 @@ function runHealthCheck(){
     const inv = (DB[s.inventoryTable] || []).find(i => i.id === s.inventoryId);
     if (!inv) {
       orphans.push({ label: describe(s, 'sales') + '  →  inv ' + s.inventoryId + ' missing', table: 'sales', id: s.id });
-    } else if ((inv.status||'') !== 'Sold' && (inv.qty||1) === 1) {
+    } else if ((inv.status||'') !== 'Sold' && (inv.qty||1) === 1 && s.inventoryCost == null) { // a sale with inventoryCost took one box or pack off the row, the last one is still in stock (PKMN-84)
       mismatched.push({ label: describe(s, 'sales') + '  ←→  ' + describe(inv, s.inventoryTable), table: 'sales', id: s.id });
     }
   });
@@ -15498,7 +15539,8 @@ function _saveSaleNow(id) {
     ...(daysHeld !== null ? { daysHeld } : {}),
     ...(itemCosts ? { itemCosts } : {}),
     ...(prevForLink && prevForLink.inventoryId    ? { inventoryId:    prevForLink.inventoryId }    : {}),
-    ...(prevForLink && prevForLink.inventoryTable ? { inventoryTable: prevForLink.inventoryTable } : {})
+    ...(prevForLink && prevForLink.inventoryTable ? { inventoryTable: prevForLink.inventoryTable } : {}),
+    ...(prevForLink && prevForLink.inventoryCost != null ? { inventoryCost: prevForLink.inventoryCost } : {})
   };
   const norm = normalizeRecord('sales', item);
   let beforeSale = null;
@@ -22829,7 +22871,7 @@ async function callAI(prompt, webSearch) {
 const KJR_TABULAR_FIELDS = {
   singles: ['id','name','set','language','type','condition','qty','listPrice','costPrice','marketPrice','status','datePurchased','priceAlert','ebayUrl','carousellUrl','tcgdexId','notes'],
   slabs: ['id','name','grader','grade','certNo','rank','listPrice','costPrice','marketPrice','datePurchased','dateListed','status','priceAlert','ebayUrl','carousellUrl','tcgdexId','notes'],
-  sales: ['id','dateSold','product','buyer','costPrice','totalCollected','shippingCost','fees','profit','margin','inventoryId','inventoryTable','channel','dateAcquired','daysHeld','notes'],
+  sales: ['id','dateSold','product','buyer','costPrice','totalCollected','shippingCost','fees','profit','margin','inventoryId','inventoryTable','channel','dateAcquired','daysHeld','notes','inventoryCost'],
   etbs: ['id','date','product','status','totalPrice','marketPrice','condition','notes'],
   boosterBoxes: ['id','date','product','status','unitPrice','qty','totalPrice','marketPrice','notes'],
   boosterPacks: ['id','date','product','status','unitPrice','qty','totalPrice','marketPrice','notes'],
@@ -23103,6 +23145,9 @@ async function importData() {
       parseMoneyField('totalCollected', 'Total collected', 0);
       parseMoneyField('shippingCost', 'Shipping cost', 0);
       if (obj.fees != null && obj.fees !== '') parseMoneyField('fees', 'Fees', 0);
+      // Optional: a blank or missing cell leaves the field off the sale, never 0
+      parseMoneyField('inventoryCost', 'Inventory cost', null);
+      if (obj.inventoryCost == null) delete obj.inventoryCost;
       if (obj.profit != null && obj.profit !== '') parseMoneyField('profit', 'Profit', 0, false, { allowNegative: true });
       if (obj.daysHeld != null) {
         parseMoneyField('daysHeld', 'Days held', '');

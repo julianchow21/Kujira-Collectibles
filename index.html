@@ -42,7 +42,7 @@
   Sentry.init({
     dsn: DSN,
     environment: 'production',
-    release: 'kujira-collectibles@4.14',
+    release: 'kujira-collectibles@4.15',
     // Sample 10 % of page loads for performance tracing - keeps quota low
     tracesSampleRate: 0.1,
     // Suppress noise that is not actionable. ResizeObserver warnings are pure
@@ -78,7 +78,7 @@
 <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js" integrity="sha384-/TQbtLCAerC3jgaim+N78RZSDYV7ryeoBCVqTuzRrFec2akfBkHS7ACQ3PQhvMVi" crossorigin="anonymous"></script>
 <!-- Geist is self-hosted (Assets/fonts, the @font-face rules sit at the top of styles.css). Only the sans is preloaded: it is on screen at first paint, Geist Mono is not. -->
 <link rel="preload" href="Assets/fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="styles.css?v=4.14">
+<link rel="stylesheet" href="styles.css?v=4.15">
 </head>
 <body>
 
@@ -277,7 +277,7 @@
       <span class="kjr-sync-dot" aria-hidden="true"></span>
       <span class="kjr-sync-text">
         <span class="kjr-sync-line1" id="sync-label">Not synced yet</span>
-        <span class="kjr-sync-line2"><span id="sync-ago"></span><span id="app-ver" title="Build version. Compare this on your local file vs the live site to see whether a deploy is pending.">v4.14 (26 Dec)</span></span>
+        <span class="kjr-sync-line2"><span id="sync-ago"></span><span id="app-ver" title="Build version. Compare this on your local file vs the live site to see whether a deploy is pending.">v4.15 (26 Dec)</span></span>
       </span>
     </button>
     <span class="sr-only" id="sync-live" role="status"></span>
@@ -1967,7 +1967,7 @@
       <th data-col-key="unitPrice" class="sortable" onclick="kjrSort('boosterBoxes','unitPrice')">Unit Price</th>
       <th data-col-key="qty" class="sortable" onclick="kjrSort('boosterBoxes','qty')">Qty</th>
       <th data-col-key="totalPrice" class="sortable" onclick="kjrSort('boosterBoxes','totalPrice')">Total</th>
-      <th data-col-key="marketPrice" class="sortable" onclick="kjrSort('boosterBoxes','marketPrice')">Market</th>
+      <th data-col-key="marketPrice" class="sortable" onclick="kjrSort('boosterBoxes','marketPrice')" title="Price of one box">Market (each)</th>
       <th data-col-key="carousellPrice" class="sortable" onclick="kjrSort('boosterBoxes','carousellPrice')">Carousell</th>
       <th data-col-key="status" class="sortable" onclick="kjrSort('boosterBoxes','status')">Status</th>
       <th data-col-key="notes">Notes</th>
@@ -1979,7 +1979,7 @@
       <th data-col-key="unitPrice"><input class="col-filter" placeholder=">50 / 100-200" title="Examples: 100 (±$1) · &gt;100 · &lt;50 · 100-200" aria-label="Filter by Unit Price" oninput="renderBoosterBoxes()" id="kjr-bb-cf-unit"></th>
       <th data-col-key="qty"><input class="col-filter" placeholder=">2 / 1-5" title="Examples: 3 (exact) · &gt;2 · &lt;5 · 1-10" aria-label="Filter by Qty" oninput="renderBoosterBoxes()" id="kjr-bb-cf-qty"></th>
       <th data-col-key="totalPrice"><input class="col-filter" placeholder=">100 / 200-500" title="Examples: 100 (±$1) · &gt;100 · &lt;50 · 100-200" aria-label="Filter by Total" oninput="renderBoosterBoxes()" id="kjr-bb-cf-total"></th>
-      <th data-col-key="marketPrice"><input class="col-filter" placeholder=">50 / 100-200" title="Examples: 100 (±$1) · &gt;100 · &lt;50 · 100-200" aria-label="Filter by Market" oninput="renderBoosterBoxes()" id="kjr-bb-cf-mkt"></th>
+      <th data-col-key="marketPrice"><input class="col-filter" placeholder=">50 / 100-200" title="Examples: 100 (±$1) · &gt;100 · &lt;50 · 100-200" aria-label="Filter by Market (each)" oninput="renderBoosterBoxes()" id="kjr-bb-cf-mkt"></th>
       <th data-col-key="carousellPrice"><input class="col-filter" placeholder=">50 / 100-200" title="Examples: 100 (±$1) · &gt;100 · &lt;50 · 100-200" aria-label="Filter by Carousell" oninput="renderBoosterBoxes()" id="kjr-bb-cf-list"></th>
       <th data-col-key="status"></th>
       <th data-col-key="notes"><input class="col-filter" placeholder="Filter..." aria-label="Filter by Notes" oninput="renderBoosterBoxes()" id="kjr-bb-cf-notes"></th>
@@ -2024,7 +2024,7 @@
       <th data-col-key="unitPrice" class="sortable" onclick="kjrSort('boosterPacks','unitPrice')">Unit Price</th>
       <th data-col-key="qty" class="sortable" onclick="kjrSort('boosterPacks','qty')">Qty</th>
       <th data-col-key="totalPrice" class="sortable" onclick="kjrSort('boosterPacks','totalPrice')">Total</th>
-      <th data-col-key="marketPrice" class="sortable" onclick="kjrSort('boosterPacks','marketPrice')">Market</th>
+      <th data-col-key="marketPrice" class="sortable" onclick="kjrSort('boosterPacks','marketPrice')" title="Price of one pack">Market (each)</th>
       <th data-col-key="carousellPrice" class="sortable" onclick="kjrSort('boosterPacks','carousellPrice')">Carousell</th>
       <th data-col-key="status" class="sortable" onclick="kjrSort('boosterPacks','status')">Status</th>
       <th data-col-key="notes">Notes</th>
@@ -2036,7 +2036,7 @@
       <th data-col-key="unitPrice"><input class="col-filter" placeholder=">5 / 10-20" title="Examples: 10 (±$1) · &gt;5 · &lt;20 · 5-15" aria-label="Filter by Unit Price" oninput="renderBoosterPacks()" id="kjr-bp-cf-unit"></th>
       <th data-col-key="qty"><input class="col-filter" placeholder=">2 / 1-5" title="Examples: 3 · &gt;2 · &lt;10 · 1-5" aria-label="Filter by Qty" oninput="renderBoosterPacks()" id="kjr-bp-cf-qty"></th>
       <th data-col-key="totalPrice"><input class="col-filter" placeholder=">20 / 50-100" title="Examples: 50 (±$1) · &gt;20 · &lt;100 · 50-200" aria-label="Filter by Total" oninput="renderBoosterPacks()" id="kjr-bp-cf-total"></th>
-      <th data-col-key="marketPrice"><input class="col-filter" placeholder=">50 / 100-200" title="Examples: 100 (±$1) · &gt;100 · &lt;50 · 100-200" aria-label="Filter by Market" oninput="renderBoosterPacks()" id="kjr-bp-cf-mkt"></th>
+      <th data-col-key="marketPrice"><input class="col-filter" placeholder=">50 / 100-200" title="Examples: 100 (±$1) · &gt;100 · &lt;50 · 100-200" aria-label="Filter by Market (each)" oninput="renderBoosterPacks()" id="kjr-bp-cf-mkt"></th>
       <th data-col-key="carousellPrice"><input class="col-filter" placeholder=">50 / 100-200" title="Examples: 100 (±$1) · &gt;100 · &lt;50 · 100-200" aria-label="Filter by Carousell" oninput="renderBoosterPacks()" id="kjr-bp-cf-list"></th>
       <th data-col-key="status"></th>
       <th data-col-key="notes"><input class="col-filter" placeholder="Filter..." aria-label="Filter by Notes" oninput="renderBoosterPacks()" id="kjr-bp-cf-notes"></th>
@@ -2182,8 +2182,9 @@ The full written guide is on Journal: [**Kujira User Guide**](https://kujira-jou
 - **Quantity** - add `x2`, and the price is the total paid, split across the units: `Pitch Black ETB x2 $180` is S$90 each. `@$90` or `$90 each` is the price of one.
 - **Card details** - click a Singles or Slabs row, a grid tile or an Overview card (on a phone, tap the card name) to open the card inspector. **Up** and **Down**, or **J** and **K**, move to the next card, **Esc** closes it.
 - **Edit** - Singles and Slabs: **Edit** in the card inspector, or in the row's **...** menu. Other tables: the row's edit button, or on a phone tap the product cell.
-- **Log a sale** - Quick Entry, "Log Sale" tab: search items (Singles, Slabs, ETBs, Booster Boxes, Packs) into the cart, set buyer, date and shipping, then Confirm.
-- **Delete** - goes to **Trash** (restore within 30 days), never a hard delete.
+- **Log a sale** - Quick Entry, "Log Sale" tab: search items (Singles, Slabs, ETBs, Booster Boxes, Packs) into the cart, set buyer, date and shipping, then Confirm. A box or pack row can be sold in part, the rest stays in stock.
+- **Boxes and packs** - **Market (each)** is the price of one box or pack. The row's value is that price times Qty.
+- **Delete** - goes to **Trash** (restore within 30 days), never a hard delete. Deleting a sale asks to put the item back in stock.
 - **Listings** - builds a Carousell title and description and pulls the market price.
 - **Tabs** - Overview, Singles, Slabs, ETBs, Booster Boxes and Packs, eBay, Sales, Reports (Chart Builder and AI Analyst), Trash.
 - **Undo / Redo** - **Ctrl+Z** / **Ctrl+Y** for any action.
@@ -2216,12 +2217,12 @@ The full written guide is on Journal: [**Kujira User Guide**](https://kujira-jou
 </div>
 
 
-<script src="app.js?v=4.14"></script>
-<script src="features.js?v=4.14"></script>
-<script src="dealer-money.js?v=4.14"></script>
-<script src="dealer-desk.js?v=4.14"></script>
-<script src="dealer-ui.js?v=4.14"></script>
-<script src="dealer-store.js?v=4.14"></script>
-<script src="dealer-production-ui.js?v=4.14"></script>
+<script src="app.js?v=4.15"></script>
+<script src="features.js?v=4.15"></script>
+<script src="dealer-money.js?v=4.15"></script>
+<script src="dealer-desk.js?v=4.15"></script>
+<script src="dealer-ui.js?v=4.15"></script>
+<script src="dealer-store.js?v=4.15"></script>
+<script src="dealer-production-ui.js?v=4.15"></script>
 </body>
 </html>

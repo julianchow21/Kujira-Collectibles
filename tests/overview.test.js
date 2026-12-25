@@ -1019,7 +1019,7 @@ test('header: the age counts in UTC days, because the stored price date is a UTC
 // One fixture with a bit of everything, in whole dollars so every figure can be checked by hand:
 //   Singles  A x2 (cost 10, price 15): cost 20, value 30 on a price.  B (cost 40, no price): cost 40, value 40 estimated.  C is Sold, left out.
 //   Slabs    D (cost 100, price 150) on a price.  E (cost 200, no price) estimated at 200.
-//   Sealed   ETB (paid 50, price 80).  Booster Box x3 (paid 300, no price) estimated at 300.  Booster Pack x10 (paid 40, price 100).
+//   Sealed   ETB (paid 50, price 80).  Booster Box x3 (paid 300, no price) estimated at 300.  Booster Pack x10 (paid 40, price 10 each).
 //            Three rows that are Sold or Opened are left out.
 //   Singles  3 units, cost 60, market 70 (30 priced, 40 estimated), gain 10
 //   Slabs    2 units, cost 300, market 350 (150 priced, 200 estimated), gain 50
@@ -1045,7 +1045,7 @@ function moneyFixture() {
       { id: 'b2', product: 'Opened Box', status: 'Opened', qty: 1, totalPrice: 888, marketPrice: 888 },
     ],
     boosterPacks: [
-      { id: 'p1', product: 'Hotel Pack', status: 'Sealed', qty: 10, unitPrice: 4, totalPrice: 40, marketPrice: 100 },
+      { id: 'p1', product: 'Hotel Pack', status: 'Sealed', qty: 10, unitPrice: 4, totalPrice: 40, marketPrice: 10 },
       { id: 'p2', product: 'Opened Pack', status: 'Opened', qty: 5, totalPrice: 777, marketPrice: 777 },
     ],
   };
@@ -1140,7 +1140,7 @@ test('exposure stats: quantity counts for singles, boxes and packs, slabs and ET
   assert.equal(by('singles').market, 5 * 3 + 4 * 1 + 10 + 10 + 10);
   assert.equal(by('slabs').units, 1, 'a slab is one unit whatever the row says');
   assert.deepEqual(Array.from(by('sealed').parts, p => p.units), [1, 6 + 1, 12], 'an ETB row is one unit, boxes and packs go by quantity');
-  assert.equal(by('sealed').market, 12 + 90 + 5 + 36, 'sealed prices are line totals, never multiplied by quantity');
+  assert.equal(by('sealed').market, 12 + 90 * 6 + 5 + 36 * 12, 'a sealed price is one unit: boxes and packs go by quantity, an ETB counts once, cost stands in once');
 });
 
 test('exposure stats: concentration is the five largest holdings by value, one row each, with the largest named', async () => {

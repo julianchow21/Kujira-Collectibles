@@ -10791,6 +10791,16 @@ function runHealthCheck(){
   if (negCost.length) F('fail', 'Pricing', negCost.length + ' item(s) have a negative cost price.', 'Search "<0" in the Singles/Slabs tab.', negCost);
   if (absurdMkt.length) F('warn', 'Pricing', absurdMkt.length + ' item(s) have a market price >50× cost (probable typo or wrong PPT match).', 'Verify by sorting Singles/Slabs by Market Price descending.', absurdMkt);
 
+  const oldSealed = kjrSealedPriceReview().map(({ table, row }) => {
+    const cost = parseFloat(row.totalPrice);
+    const info = kjrSealedMarketInfo(table, row);
+    return { label: describe(row, table) + ' · qty ' + info.qty + ' · ' + kjrSealedMarketText(info).replace(' × ' + info.qty, '') +
+      ' · cost ' + fmt(cost, Number.isInteger(cost) ? 0 : 2), table, id: row.id };
+  });
+  if (oldSealed.length)
+    F('warn', 'Pricing', oldSealed.length + ' booster row(s) have a market price typed before v4.15. It now counts as the price of one unit.',
+      'If the figure was the total for the row, type the price of one box or pack in the Market (each) cell. If it is already per unit, ignore this finding.', oldSealed);
+
   // 3. eBay currency math
   const badEbay = [];
   const rate = (typeof _sgdRate === 'number' && _sgdRate > 0) ? _sgdRate : 1.27;
@@ -11713,6 +11723,40 @@ function effectiveMarketInfo(i) {
 // Thin wrapper for any caller that only needs the bare number (grepped, no
 // other caller currently exists, kept for back-compat/future use).
 function effectiveMarket(i) { return effectiveMarketInfo(i).value; }
+
+// Sealed rows (PKMN-85). marketPrice is the price of ONE box, pack or ETB, totalPrice is what the WHOLE row cost. A Booster Box or Pack row
+// holds qty units, an ETB row is always one. Every value and gain of a sealed row comes from here. With no price the row's cost stands in,
+// once, as an estimate. The caller names the table, a row alone does not say which it is in.
+function kjrSealedMarketInfo(table, row) {
+  const qty = table === 'boosterBoxes' || table === 'boosterPacks' ? Math.max(1, parseInt(row.qty) || 1) : 1;
+  const price = parseFloat(row.marketPrice);
+  if (price > 0) return { qty, unit: price, value: Math.round((price * qty + Number.EPSILON) * 100) / 100, isEstimate: false };
+  const cost = parseFloat(row.totalPrice);
+  const value = cost > 0 ? cost : 0;
+  return { qty, unit: value / qty, value, isEstimate: true };
+}
+// "S$250 each × 3 = S$750", cents only when there are some
+function kjrSealedMarketText(info) {
+  const money = n => fmt(n, Number.isInteger(n) ? 0 : 2);
+  return money(info.unit) + ' each × ' + info.qty + ' = ' + money(info.value);
+}
+// Before v4.15 a booster row's price was counted once per row, so an older one may be a total. Pure: it lists the active rows with more than one
+// unit and a price that was not typed as a per-unit price (updateField marks those in priceHistory). Nothing is converted or edited.
+function kjrSealedPriceReview() {
+  const rows = [];
+  ['boosterBoxes', 'boosterPacks'].forEach(table => {
+    (DB[table] || []).forEach(row => {
+      if (!row || !kjrIsActiveStatus(table, row.status)) return;
+      const info = kjrSealedMarketInfo(table, row);
+      if (info.qty < 2 || info.isEstimate) return;
+      const hist = Array.isArray(row.priceHistory) ? row.priceHistory : [];
+      const last = hist[hist.length - 1];
+      if (last && last.per === 'unit' && parseFloat(last.price) === info.unit) return;
+      rows.push({ table, row });
+    });
+  });
+  return rows;
+}
 
 function sortItems(items, table) {
   const s = sortState[table];
@@ -13607,11 +13651,14 @@ function updateField(table, id, field, val) {
   // Record price history whenever marketPrice is manually updated
   if (field === 'marketPrice' && val && !isNaN(parseFloat(val))) {
     if (!item.priceHistory) item.priceHistory = [];
-    item.priceHistory.push({ date: new Date().toISOString().slice(0,10), price: parseFloat(val), source: 'manual' });
+    const entry = { date: new Date().toISOString().slice(0,10), price: parseFloat(val), source: 'manual' };
+    if (table === 'boosterBoxes' || table === 'boosterPacks') entry.per = 'unit'; // typed under "Market (each)", kjrSealedPriceReview reads it
+    item.priceHistory.push(entry);
     if (item.priceHistory.length > PRICE_HISTORY_MAX) item.priceHistory = item.priceHistory.slice(-PRICE_HISTORY_MAX);
   }
   markDirty(table, id);
   saveData();
+  if (field === 'marketPrice' && (table === 'boosterBoxes' || table === 'boosterPacks')) kjrSealedPriceRefresh(table, item);
   // Audit trail: log every inline field edit so price/market/qty/etc.
   // changes are attributable. Without this, a price drop from manual edits
   // is invisible to the changelog - bad for decision-making accountability.
@@ -15945,20 +15992,16 @@ function computeDashboardStats() {
   const mktSingles   = DB.singles.filter(i => (i.status||'Available') === 'Available').reduce((s,i) => s + getMkt(i, 'singles')*(parseInt(i.qty)||1), 0);
   const mktSlabs     = DB.slabs.filter(i => (i.status||'Available') === 'Available').reduce((s,i) => s + getMkt(i, 'slabs'), 0);
   // Sealed market value - used for the exposure breakdown card only.
-  // Behavior: use real marketPrice when set. If unset, fall back to cost
-  // (so an un-priced row doesn't read as zero exposure). Previously this
+  // Behavior: price of one unit times the row's quantity (kjrSealedMarketInfo).
+  // If unset, the row's cost (so an un-priced row doesn't read as zero exposure). Previously this
   // returned max(market, cost), which biased sealed P&L positive and hid
   // real drawdowns - a Booster Box trading below cost would still read flat.
-  const sealedMkt = (rows) => rows.reduce((s,r) => {
-    const m = parseFloat(r.marketPrice);
-    if (!isNaN(m) && m > 0) return s + m;
-    const c = parseFloat(r.totalPrice) || 0;
-    return s + c;
-  }, 0);
-  const mktEtb = sealedMkt(etbInStock);
-  const mktBb  = sealedMkt(bbInStock);
-  const mktBp  = sealedMkt(bpInStock);
-  const mktSealed = mktEtb + mktBb + mktBp;
+  const toCents = n => Math.round(n * 100) / 100;
+  const sealedMkt = (table, rows) => toCents(rows.reduce((s,r) => s + kjrSealedMarketInfo(table, r).value, 0));
+  const mktEtb = sealedMkt('etbs', etbInStock);
+  const mktBb  = sealedMkt('boosterBoxes', bbInStock);
+  const mktBp  = sealedMkt('boosterPacks', bpInStock);
+  const mktSealed = toCents(mktEtb + mktBb + mktBp);
   // Headline Total Market Value: Singles + Slabs only - matches the
   // freshness chip's scope. If the user has no marketPrice anywhere on
   // Singles/Slabs, this is correctly 0 (no more silent padding from
@@ -16399,8 +16442,8 @@ function kjrOvSalesHtml(rows) {
 // the status rules computeDashboardStats uses). Each returns units (quantity aware), cost, market value and how
 // much of that value is a real market price. The value is effectiveMarketInfo, the rule the hero uses: a live
 // marketPrice, else the cost as an estimate, so an unpriced row adds to "estimated" and never to "priced".
-// Sealed prices are typed by hand and, like totalPrice, are line totals (no quantity multiplier, and an ETB row has
-// no quantity). The same rows feed the concentration line: the five largest holdings (one row each) as a share of
+// A sealed price is typed by hand and is the price of one unit, totalPrice is the whole row's cost (kjrSealedMarketInfo,
+// an ETB row has no quantity). The same rows feed the concentration line: the five largest holdings (one row each) as a share of
 // the total market value. A singles quantity is held at 1 or more, so a bad row cannot draw a negative bar.
 function kjrOvExposureStats(db) {
   const src = db || DB;
@@ -16426,15 +16469,14 @@ function kjrOvExposureStats(db) {
     const mi = effectiveMarketInfo(r);
     add(slabs, r.name, 1, num(r.costPrice), num(mi.value), !mi.isEstimate);
   });
-  // A sealed row keeps what was paid in totalPrice, so it stands in for costPrice in the shared pricing rule.
-  const sealedRows = (b, rows, inStock, hasQty) => (rows || []).forEach(r => {
+  const sealedRows = (b, table, rows, inStock) => (rows || []).forEach(r => {
     if (!r || !inStock.test(r.status || '')) return;
-    const mi = effectiveMarketInfo({ marketPrice: r.marketPrice, costPrice: r.totalPrice });
-    add(b, r.product, hasQty ? Math.max(1, parseInt(r.qty) || 1) : 1, num(r.totalPrice), num(mi.value), !mi.isEstimate);
+    const info = kjrSealedMarketInfo(table, r);
+    add(b, r.product, info.qty, num(r.totalPrice), info.value, !info.isEstimate);
   });
-  sealedRows(etb, src.etbs, /in\s*stock/i, false);
-  sealedRows(bb, src.boosterBoxes, /unopened/i, true);
-  sealedRows(bp, src.boosterPacks, /sealed/i, true);
+  sealedRows(etb, 'etbs', src.etbs, /in\s*stock/i);
+  sealedRows(bb, 'boosterBoxes', src.boosterBoxes, /unopened/i);
+  sealedRows(bp, 'boosterPacks', src.boosterPacks, /sealed/i);
 
   const sum = (b, parts) => {
     parts.forEach(p => { b.units += p.units; b.cost += p.cost; b.market += p.market; b.priced += p.priced; b.estimated += p.estimated; });
@@ -17032,18 +17074,22 @@ function _buildAnalystSnapshot(){
   // meant a high-ROI but low-priced slab (e.g. an Eevee TAG 10 bought
   // cheap) could fall out of the AI's view entirely.
   // Sort only - falling back to cost here just orders unpriced rows
-  // sensibly, it never reaches the payload as a market figure. Routed
-  // through effectiveMarketInfo (F2): this sorts both singles (unit-priced)
-  // and sealed arrays (etbs/bb/bp, line-total priced), so it keeps the
-  // totalPrice tail for the sealed rows that have no costPrice field.
-  const bySgdValue = arr => [...arr].sort((a,b) => (effectiveMarketInfo(b).value || (parseFloat(b.totalPrice)||0)) - (effectiveMarketInfo(a).value || (parseFloat(a.totalPrice)||0)));
+  // sensibly, it never reaches the payload as a market figure. Singles go by
+  // unit value (effectiveMarketInfo, F2), sealed rows by the whole row's value.
+  const bySgdValue = arr => [...arr].sort((a,b) => effectiveMarketInfo(b).value - effectiveMarketInfo(a).value);
+  const bySealedValue = (table, arr) => [...arr].sort((a,b) => kjrSealedMarketInfo(table, b).value - kjrSealedMarketInfo(table, a).value);
   const TOP = { singles: 200, sealed: 60 };
   // Sealed market value must never fall back to cost (Julian: "if it cannot
   // find the current market price, it should leave it blank and not corrupt
   // the data by giving the cost price"). null means genuinely unpriced, kept
-  // out of the AI's totals rather than silently counted at cost.
-  const sealedMarket = r => kjrNum(r.marketPrice) > 0 ? round(r.marketPrice) : null;
-  const sealedRoi = r => kjrNum(r.marketPrice) > 0 ? inventoryRoi(r.totalPrice, r.marketPrice) : null;
+  // out of the AI's totals rather than silently counted at cost. cost_sgd and
+  // market_sgd both cover the whole row, market_unit_sgd is one unit of it.
+  const sealedRow = (type, table, r) => {
+    const info = kjrSealedMarketInfo(table, r), priced = !info.isEstimate;
+    return { type, name: trim(r.product,60), qty: info.qty, cost_sgd: round(r.totalPrice),
+      market_sgd: priced ? round(info.value) : null, market_unit_sgd: priced ? round(info.unit) : null,
+      roi_on_cost_pct: priced ? inventoryRoi(r.totalPrice, info.value) : null };
+  };
 
   // a stale estimate (kjrIsStaleEstimate) is sent as unpriced, the way the totals count it
   const liveMarket = i => (kjrIsStaleEstimate(i) ? '' : i.marketPrice);
@@ -17082,15 +17128,17 @@ function _buildAnalystSnapshot(){
     };
   });
   const sealed = [
-    ...bySgdValue(etbsAll).slice(0, TOP.sealed).map(r => ({ type:'ETB', name: trim(r.product,60), qty: parseInt(r.qty)||1, cost_sgd: round(r.totalPrice), market_sgd: sealedMarket(r), roi_on_cost_pct: sealedRoi(r) })),
-    ...bySgdValue(bbAll).slice(0, TOP.sealed).map(r => ({ type:'Booster Box', name: trim(r.product,60), qty: parseInt(r.qty)||1, cost_sgd: round(r.totalPrice), market_sgd: sealedMarket(r), roi_on_cost_pct: sealedRoi(r) })),
-    ...bySgdValue(bpAll).slice(0, TOP.sealed).map(r => ({ type:'Booster Pack', name: trim(r.product,60), qty: parseInt(r.qty)||1, cost_sgd: round(r.totalPrice), market_sgd: sealedMarket(r), roi_on_cost_pct: sealedRoi(r) })),
+    ...bySealedValue('etbs', etbsAll).slice(0, TOP.sealed).map(r => sealedRow('ETB', 'etbs', r)),
+    ...bySealedValue('boosterBoxes', bbAll).slice(0, TOP.sealed).map(r => sealedRow('Booster Box', 'boosterBoxes', r)),
+    ...bySealedValue('boosterPacks', bpAll).slice(0, TOP.sealed).map(r => sealedRow('Booster Pack', 'boosterPacks', r)),
   ];
   // Totals computed from the FULL dataset, not the top-N slice.
   // sumMarket keeps the cost fallback for singles/slabs (their own market
   // fields are separately zero-guarded elsewhere) but sealed totals below
   // are summed over priced rows only - see sumSealedMarket.
-  const sumCost   = arr => arr.reduce((s,i) => s + (num(i.costPrice||i.totalPrice) * (parseInt(i.qty)||1)), 0);
+  // Singles and slabs carry a unit cost, a sealed row's totalPrice is already the whole row.
+  const sumCost   = arr => arr.reduce((s,i) => s + (num(i.costPrice) * (parseInt(i.qty)||1)), 0);
+  const sumSealedCost = arr => arr.reduce((s,r) => s + num(r.totalPrice), 0);
   const sumRealisedCost = arr => arr.reduce((s,i) => {
     const financials = kjrDealerSaleFinancials(i);
     return financials.known ? s + (financials.cost || 0) : s;
@@ -17100,8 +17148,11 @@ function _buildAnalystSnapshot(){
   // no totalPrice tail is needed here.
   const sumMarket = arr => arr.reduce((s,i) => s + (effectiveMarketInfo(i).value * (parseInt(i.qty)||1)), 0);
   // Sealed-only: sum market over priced rows, never fall back to cost.
-  const sumSealedMarket = arr => arr.reduce((s,r) => s + (kjrNum(r.marketPrice) > 0 ? kjrNum(r.marketPrice) * (parseInt(r.qty)||1) : 0), 0);
-  const countSealedPriced = arr => arr.filter(r => kjrNum(r.marketPrice) > 0).length;
+  const sumSealedMarket = (table, arr) => arr.reduce((s,r) => {
+    const info = kjrSealedMarketInfo(table, r);
+    return info.isEstimate ? s : s + info.value;
+  }, 0);
+  const countSealedPriced = (table, arr) => arr.filter(r => !kjrSealedMarketInfo(table, r).isEstimate).length;
   const sumProfit = arr => arr.reduce((s,i) => {
     const financials = kjrDealerSaleFinancials(i);
     return financials.known ? s + (financials.profit || 0) : s;
@@ -17123,14 +17174,14 @@ function _buildAnalystSnapshot(){
     sales_count:   salesAll.length,
     cost_singles_sgd: round(sumCost(singlesAll)),
     cost_slabs_sgd:   round(sumCost(slabsAll)),
-    cost_sealed_sgd:  round(sumCost(etbsAll) + sumCost(bbAll) + sumCost(bpAll)),
+    cost_sealed_sgd:  round(sumSealedCost(etbsAll) + sumSealedCost(bbAll) + sumSealedCost(bpAll)),
     market_singles_sgd: round(sumMarket(singlesAll)),
     market_slabs_sgd:   round(sumMarket(slabsAll)),
     // Sealed market value: priced rows only, no cost fallback (see sumSealedMarket).
     // sealed_priced_count / sealed_count together give the model "N of M priced"
     // context instead of silently treating unpriced sealed stock as valued at cost.
-    market_sealed_sgd:  round(sumSealedMarket(etbsAll) + sumSealedMarket(bbAll) + sumSealedMarket(bpAll)),
-    sealed_priced_count: countSealedPriced(etbsAll) + countSealedPriced(bbAll) + countSealedPriced(bpAll),
+    market_sealed_sgd:  round(sumSealedMarket('etbs', etbsAll) + sumSealedMarket('boosterBoxes', bbAll) + sumSealedMarket('boosterPacks', bpAll)),
+    sealed_priced_count: countSealedPriced('etbs', etbsAll) + countSealedPriced('boosterBoxes', bbAll) + countSealedPriced('boosterPacks', bpAll),
     realised_revenue_sgd: round(sumRevenue(salesAll)),
     realised_profit_sgd:  round(totalRealisedProfit),
     realised_roi_on_cost_pct: totalRealisedCost > 0 ? r1((totalRealisedProfit/totalRealisedCost)*100) : null,
@@ -17151,6 +17202,7 @@ function _buildAnalystSnapshot(){
         dealer_pending_settlement_count: 'Dealer sales whose server settlement is Unknown. Their revenue and profit fields stay null and are excluded from realised totals.',
         unrealised_pnl_sgd:'Market value minus cost on a still-held item.',
         market_sgd_null:   'null on a sealed row (ETB/Booster Box/Booster Pack) means no market price has been entered yet - treat as unpriced, never assume it equals cost.',
+        sealed_row_money:  'On a sealed row, cost_sgd and market_sgd cover the whole row (all qty units). market_unit_sgd is the market price of one unit, do not compare it with cost_sgd.',
         sealed_priced_count: 'How many of sealed_count sealed items have a market price set. Compare against sealed_count before stating a total sealed market value.'
       }
     } };
@@ -17197,7 +17249,8 @@ async function sendAiAnalyst() {
     '  • roi_on_cost_pct  = Profit ÷ Cost × 100 (use this when the user asks for ROI or "return on investment")',
     '  • gross_margin_pct = Profit ÷ Revenue × 100 (use this when the user asks for "margin %" on a sale)',
     '  • unrealised_pnl_sgd = Market − Cost for held inventory',
-    '  • On sealed items (ETB/Booster Box/Booster Pack), market_sgd:null means unpriced - never assume it equals cost_sgd, say it is unpriced instead.',
+    '  • On sealed items (ETB/Booster Box/Booster Pack), cost_sgd and market_sgd cover the whole row (qty units), market_unit_sgd is one unit.',
+    '  • On sealed items, market_sgd:null means unpriced - never assume it equals cost_sgd, say it is unpriced instead.',
     '',
     'RANKING RULES:',
     '  • "Most profitable sale" → sort by profit_sgd DESC.',
@@ -23781,19 +23834,13 @@ const CB_FIELDS = {
   //   'usd'   → "US$1,234"
   //   'pct'   → "25%"
   //   'count' → "5"           (no currency prefix)
-  // costPrice falls back to totalPrice so sealed sources work without their
-  // own bespoke measure.
+  // The money getters take the row's sealed table (undefined for any other row), see _cbCost and _cbMarket.
   costPrice:    { label: 'Cost Price (S$)',    icon: 'cash', type: 'meas', agg: 'sum', weighted: true, unit:'sgd',   tables: _INV_SOURCES,
-                  get: i => parseFloat(i.costPrice ?? i.totalPrice)||0 },
-  // Routed through effectiveMarketInfo (F2) so singles/slabs agree with the
-  // marketPrice cell, sort and dashboard on cost-as-estimate fallback. Sealed
-  // tables have no costPrice field at all, so effectiveMarketInfo always
-  // returns 0 for them and the tail `|| totalPrice` fallback is what actually
-  // prices them, exactly as before this change.
+                  get: (i, sealed) => _cbCost(i, sealed) },
   marketPrice:  { label: 'Market Price (S$)',  icon: 'trend', type: 'meas', agg: 'sum', weighted: true, unit:'sgd',   tables: _INV_SOURCES,
-                  get: i => effectiveMarketInfo(i).value || (parseFloat(i.totalPrice) || 0) },
+                  get: (i, sealed) => _cbMarket(i, sealed) },
   pnl:          { label: 'Unrealised P&L',     icon: 'trend', type: 'meas', agg: 'sum', weighted: true, unit:'sgd',   tables: _INV_SOURCES,
-                  get: i => (effectiveMarketInfo(i).value || (parseFloat(i.totalPrice) || 0)) - (parseFloat(i.costPrice ?? i.totalPrice)||0) },
+                  get: (i, sealed) => _cbMarket(i, sealed) - _cbCost(i, sealed) },
   itemCount:    { label: 'Item Count',         icon: 'hash', type: 'meas', agg: 'sum', weighted: true, unit:'count', tables: _INV_SOURCES,
                   get: () => 1 },
   revenue:      { label: 'Revenue (S$)',       icon: 'coin', type: 'meas', agg: 'sum', unit:'sgd',   tables: ['sales','everything'],  get: s => parseFloat(s.totalCollected)||0 },
@@ -24291,6 +24338,19 @@ function getChartBuilderData() {
   return _cbItemsForSource(src, kw);
 }
 
+// The quantity the aggregator weights a row by. A sealed row's money getters give its whole-row figure over this same number, so the
+// weighting lands on the whole row: totalPrice once, and the unit price times the units (PKMN-85, an ETB's stray qty counts once).
+function _cbWeight(item) { return parseInt(item.qty) || 1; }
+function _cbCost(i, sealedTable) {
+  if (sealedTable) return (parseFloat(i.totalPrice) || 0) / _cbWeight(i);
+  return parseFloat(i.costPrice ?? i.totalPrice) || 0;
+}
+// Singles and slabs: effectiveMarketInfo (F2), so they agree with the marketPrice cell, sort and dashboard on cost-as-estimate fallback.
+function _cbMarket(i, sealedTable) {
+  if (sealedTable) return kjrSealedMarketInfo(sealedTable, i).value / _cbWeight(i);
+  return effectiveMarketInfo(i).value || (parseFloat(i.totalPrice) || 0);
+}
+
 // Shared aggregator - used by both the live builder and saved charts so that
 // the same {source, xFields, yFields} config always produces the SAME numbers.
 // Previously _drawSavedChart did a naive sum that ignored agg='avg' and
@@ -24305,6 +24365,8 @@ function _cbAggregate(items, xFields, yFields, source, sort, topN) {
     return (v === undefined || v === null || v === '') ? '?' : String(v);
   }).join(' · ');
 
+  const sealedTables = new Map(); // row -> the sealed table holding it
+  ['etbs','boosterBoxes','boosterPacks'].forEach(t => (DB[t]||[]).forEach(r => sealedTables.set(r, t)));
   const grouped = {}; // grouped[xKey][yKey] = { sum, n, weightedSum, weight }
   items.forEach(item => {
     const xKey = getXKey(item);
@@ -24315,8 +24377,8 @@ function _cbAggregate(items, xFields, yFields, source, sort, topN) {
     yFields.forEach(k => {
       const f = CB_FIELDS[k];
       if (!f) return;
-      const v = parseFloat(f.get(item)) || 0;
-      const w = (weightedSourceOk && f.weighted) ? (parseInt(item.qty)||1) : 1;
+      const v = parseFloat(f.get(item, sealedTables.get(item))) || 0;
+      const w = (weightedSourceOk && f.weighted) ? _cbWeight(item) : 1;
       grouped[xKey][k].sum += v;
       grouped[xKey][k].n   += 1;
       grouped[xKey][k].weightedSum += v * w;

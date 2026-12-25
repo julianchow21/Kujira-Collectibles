@@ -959,8 +959,8 @@ function renderEtbs(){
   // "leave it blank and not corrupt the data by giving the cost price"). Sum
   // over priced rows only, matching the zero-fallback convention renderSingles
   // uses for its own Market Price stat card.
-  const pricedEtbs  = inStock.filter(r => kjrNum(r.marketPrice) > 0);
-  const totalMarket = pricedEtbs.reduce((s,r) => s + kjrNum(r.marketPrice), 0);
+  const pricedEtbs  = inStock.filter(r => !kjrSealedMarketInfo('etbs', r).isEstimate);
+  const totalMarket = pricedEtbs.reduce((s,r) => s + kjrSealedMarketInfo('etbs', r).value, 0);
   // Profit compares priced rows' own market against their own cost only - never
   // partial market against full cost across the whole In-Stock set.
   const pricedCost  = pricedEtbs.reduce((s,r) => s + kjrNum(r.totalPrice), 0);
@@ -1031,6 +1031,21 @@ function renderEtbs(){
 }
 
 // ═════════════ Booster Boxes ═════════════
+// The Market (each) cell of a Boxes or Packs row is the price of ONE box or pack. A priced row holding several says its total in the title.
+function kjrSealedMarketTitle(table, r) {
+  const info = kjrSealedMarketInfo(table, r);
+  return !info.isEstimate && info.qty > 1 ? kjrSealedMarketText(info) : '';
+}
+// A typed price does not redraw the table (focus would be lost), so updateField calls this for the cell's title and the sealed total.
+function kjrSealedPriceRefresh(table, row) {
+  const key = table + '/' + row.id;
+  Array.from(document.querySelectorAll('input[data-sealed-price]')).forEach(input => {
+    if (input.getAttribute('data-sealed-price') !== key) return;
+    const cell = input.parentNode, title = kjrSealedMarketTitle(table, row);
+    if (title) cell.setAttribute('title', title); else cell.removeAttribute('title');
+  });
+  if (typeof window.renderBbBpStats === 'function') window.renderBbBpStats();
+}
 const KJR_BB_FIELDS = [
   { key:'date',       label:'Date',         type:'date' },
   { key:'product',    label:'Product',      type:'text' },
@@ -1102,7 +1117,7 @@ function renderBoosterBoxes(){
     '<td data-col-key="qty" class="num">'+kjrEscape(r.qty||'')+'</td>' +
     '<td data-col-key="totalPrice" class="num">'+kjrFmt(r.totalPrice)+'</td>' +
     // Inline market + carousell price - same UX as Singles/Slabs/ETBs.
-    '<td data-col-key="marketPrice" class="num"><input class="kjr-inline" style="width:80px;background:transparent;border:none;color:var(--text);font-family:inherit;font-size:12px;text-align:right" value="'+kjrEscape(kjrNum(r.marketPrice) > 0 ? '$'+Math.round(kjrNum(r.marketPrice)) : '')+'" placeholder="-" onchange="updateField(\'boosterBoxes\',' + kjrInlineArg(r.id) + ',\'marketPrice\',kjrMoneyStr(this.value))"></td>' +
+    '<td data-col-key="marketPrice" class="num"' + (kjrSealedMarketTitle('boosterBoxes', r) ? ' title="' + kjrEscape(kjrSealedMarketTitle('boosterBoxes', r)) + '"' : '') + '><input class="kjr-inline" style="width:80px;background:transparent;border:none;color:var(--text);font-family:inherit;font-size:12px;text-align:right" value="'+kjrEscape(kjrNum(r.marketPrice) > 0 ? '$'+Math.round(kjrNum(r.marketPrice)) : '')+'" placeholder="-" aria-label="Market price for one box in S$" data-sealed-price="boosterBoxes/' + kjrEscape(r.id) + '" onchange="updateField(\'boosterBoxes\',' + kjrInlineArg(r.id) + ',\'marketPrice\',kjrMoneyStr(this.value))"></td>' +
     '<td data-col-key="carousellPrice" class="num"><input class="kjr-inline" style="width:80px;background:transparent;border:none;color:var(--text);font-family:inherit;font-size:12px;text-align:right" value="'+kjrEscape(kjrNum(r.carousellPrice) > 0 ? '$'+Math.round(kjrNum(r.carousellPrice)) : '')+'" placeholder="-" onchange="updateField(\'boosterBoxes\',' + kjrInlineArg(r.id) + ',\'carousellPrice\',kjrMoneyStr(this.value))"></td>' +
     '<td data-col-key="status">'+kjrPill(r.status)+'</td>' +
     '<td data-col-key="notes" style="text-align:left;color:var(--text2);font-size:12px">'+kjrEscape(r.notes||'')+'</td>' +
@@ -2758,11 +2773,11 @@ function renderBoosterPacks(){
   const inactive = sorted.filter(r => !kjrIsActiveStatus('boosterPacks', r.status));
   const sealed = active.filter(r => /sealed/.test((r.status||'').toLowerCase()));
   const totalPacks = sealed.reduce((s,r) => s + (kjrNum(r.qty)||1), 0);
-  const sealedVal  = sealed.reduce((s,r) => s + kjrNum(r.totalPrice), 0);
+  const sealedVal  = sealed.reduce((s,r) => s + kjrSealedMarketInfo('boosterPacks', r).value, 0);
   document.getElementById('kjr-bp-stats').innerHTML =
     kjrStatCard('Sealed Lots', sealed.length, 'Status = Sealed') +
     kjrStatCard('Sealed Packs', totalPacks.toString(), 'Sum of qty for Sealed rows') +
-    kjrStatCard('Sealed Value', kjrFmt(sealedVal) || 'S$0', 'Sum of totalPrice for Sealed rows');
+    kjrStatCard('Sealed Value', kjrFmt(sealedVal) || 'S$0', 'Market price each times qty for Sealed rows, cost where no price is set');
   const rowHtml = (r, sold) => '<tr' + (sold ? ' class="sold-row"' : '') + '>' +
     '<td data-col-key="date">'+kjrEscape(toDateMmmYyyy(r.date)||'')+'</td>' +
     '<td data-col-key="product" style="text-align:left">'+kjrEscape(r.product||'')+'</td>' +
@@ -2770,7 +2785,7 @@ function renderBoosterPacks(){
     '<td data-col-key="qty" class="num">'+kjrEscape(r.qty||'')+'</td>' +
     '<td data-col-key="totalPrice" class="num">'+kjrFmt(r.totalPrice)+'</td>' +
     // Inline market + carousell price - same UX as Singles/Slabs/Booster Boxes.
-    '<td data-col-key="marketPrice" class="num"><input class="kjr-inline" style="width:80px;background:transparent;border:none;color:var(--text);font-family:inherit;font-size:12px;text-align:right" value="'+kjrEscape(kjrNum(r.marketPrice) > 0 ? '$'+Math.round(kjrNum(r.marketPrice)) : '')+'" placeholder="-" onchange="updateField(\'boosterPacks\',' + kjrInlineArg(r.id) + ',\'marketPrice\',kjrMoneyStr(this.value))"></td>' +
+    '<td data-col-key="marketPrice" class="num"' + (kjrSealedMarketTitle('boosterPacks', r) ? ' title="' + kjrEscape(kjrSealedMarketTitle('boosterPacks', r)) + '"' : '') + '><input class="kjr-inline" style="width:80px;background:transparent;border:none;color:var(--text);font-family:inherit;font-size:12px;text-align:right" value="'+kjrEscape(kjrNum(r.marketPrice) > 0 ? '$'+Math.round(kjrNum(r.marketPrice)) : '')+'" placeholder="-" aria-label="Market price for one pack in S$" data-sealed-price="boosterPacks/' + kjrEscape(r.id) + '" onchange="updateField(\'boosterPacks\',' + kjrInlineArg(r.id) + ',\'marketPrice\',kjrMoneyStr(this.value))"></td>' +
     '<td data-col-key="carousellPrice" class="num"><input class="kjr-inline" style="width:80px;background:transparent;border:none;color:var(--text);font-family:inherit;font-size:12px;text-align:right" value="'+kjrEscape(kjrNum(r.carousellPrice) > 0 ? '$'+Math.round(kjrNum(r.carousellPrice)) : '')+'" placeholder="-" onchange="updateField(\'boosterPacks\',' + kjrInlineArg(r.id) + ',\'carousellPrice\',kjrMoneyStr(this.value))"></td>' +
     '<td data-col-key="status">'+kjrPill(r.status)+'</td>' +
     '<td data-col-key="notes" style="text-align:left;color:var(--text2);font-size:12px">'+kjrEscape(r.notes||'')+'</td>' +
@@ -2948,12 +2963,12 @@ document.addEventListener('DOMContentLoaded', () => {
     const sealedPacks = packs.filter(r => (r.status||'').toLowerCase().includes('sealed'));
     const boxUnits  = sealedBoxes.reduce((s,r) => s + kjrNum(r.qty), 0);
     const packUnits = sealedPacks.reduce((s,r) => s + kjrNum(r.qty), 0);
-    const boxVal    = sealedBoxes.reduce((s,r) => s + kjrNum(r.totalPrice), 0);
-    const packVal   = sealedPacks.reduce((s,r) => s + kjrNum(r.totalPrice), 0);
+    const boxVal    = sealedBoxes.reduce((s,r) => s + kjrSealedMarketInfo('boosterBoxes', r).value, 0);
+    const packVal   = sealedPacks.reduce((s,r) => s + kjrSealedMarketInfo('boosterPacks', r).value, 0);
     const el = document.getElementById('kjr-bbbp-stats');
     if (!el) return;
     el.innerHTML =
-      kjrStatCard('Total Sealed', kjrFmt(boxVal+packVal) || 'S$0', 'Combined value of sealed boxes + sealed packs') +
+      kjrStatCard('Total Sealed', kjrFmt(boxVal+packVal) || 'S$0', 'Value of sealed boxes and packs: market price each times qty, cost where no price is set') +
       kjrStatCard('Sealed Boxes', boxUnits.toString(),  'Sum of qty across Unopened box rows') +
       kjrStatCard('Sealed Packs', packUnits.toString(), 'Sum of qty across Sealed pack rows');
     // little count badges next to each section header

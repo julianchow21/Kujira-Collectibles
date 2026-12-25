@@ -7147,7 +7147,12 @@ async function deleteSelected(table) {
   }
 
   const itemsToTrash = DB[table].filter(i => ids.has(i.id));
-  if (!await sendBatchToTrash(table, itemsToTrash, 'bulk')) return;
+  // Deleted sales can put their items back (PKMN-86). One question for the whole selection.
+  const restock = table === 'sales' ? await _kjrAskRestock(itemsToTrash) : null;
+  if (restock === false) return;
+  const restockIds = new Set((restock || []).flatMap(p => p.saleIds));
+
+  if (!await sendBatchToTrash(table, itemsToTrash, row => restockIds.has(row.id) ? 'restocked' : 'bulk')) return;
   let linkedTrashReady = false;
   if (voidLinkedSales) {
     linkedTrashReady = await sendBatchToTrash('sales', linkedSales, 'linked-item-bulk-deleted');
@@ -7175,6 +7180,9 @@ async function deleteSelected(table) {
     renderSales();
   }
 
+  // Same step as the sales' removal, so one Undo reverses both.
+  const restocked = restock ? _kjrApplyRestock(restock) : null;
+
   // ── Optimistic update: remove from UI immediately ──
   // Focus: the single delete's rule (v3.74). Note where the first selected row sits in the drawn list before the rows go, then
   // hand focus to the row that took its place once the list is redrawn (Singles and Slabs). The bar hides with the selection, so
@@ -7189,7 +7197,7 @@ async function deleteSelected(table) {
   if (table === 'sales') renderSales();
   if (focusPlan && typeof kjrDeleteFocusRestore === 'function') kjrDeleteFocusRestore(focusPlan);
   if (typeof kjrBulkBarFocusRescue === 'function') kjrBulkBarFocusRescue(table);
-  toast(count + ' moved to trash · view in 🗑 tab');
+  toast(count + ' moved to trash · ' + ((restocked && _kjrRestockNote(restocked)) || 'view in 🗑 tab'), restocked && restocked.skipped.length ? 6000 : undefined);
   // Audit: list the names + cost of every deleted row so the changelog
   // can answer "what did we just lose?" without diving into trash.
   // Cap the list at 20 names to keep entries readable; full set is in trash.
@@ -7198,6 +7206,7 @@ async function deleteSelected(table) {
   const sample = itemsToTrash.slice(0, 20).map(labelOf);
   const extraBulk = sample.join(' · ') + (itemsToTrash.length > sample.length ? ' · …+' + (itemsToTrash.length - sample.length) + ' more' : '');
   clLog('delete', table, count + ' items deleted (bulk)', extraBulk);
+  if (restocked) _kjrFinishStock(restocked.done);
 
   // Trash copies are already confirmed or durably queued above. Only now may
   // source deletes start. Await every attempt so no caller can observe a
@@ -13654,7 +13663,7 @@ async function sendBatchToTrash(table, items, reason) {
   }
   const rows = items.map(item => ({
     id: genId('trash') + '_' + item.id.slice(-4),
-    data: { originalTable: table, originalId: item.id, item, reason: reason || 'bulk', deletedAt: new Date().toISOString() },
+    data: { originalTable: table, originalId: item.id, item, reason: (typeof reason === 'function' ? reason(item) : reason) || 'bulk', deletedAt: new Date().toISOString() },
     updated_at: new Date().toISOString()
   }));
   if (isLocalhostPreview()) {
@@ -13823,6 +13832,8 @@ async function restoreFromTrash(trashId) {
       toast('Already restored');
       return;
     }
+    const unstock = originalTable === 'sales' ? await _kjrAskUnstock(item, entry.data.reason) : null;
+    if (unstock === false) return;
     // The CAS restore must carry the exact clean bytes saved in Trash. Keep
     // those bytes for the server operation, then canonicalise only the local
     // optimistic row so an older snapshot (for example condition "NM") still
@@ -13856,6 +13867,7 @@ async function restoreFromTrash(trashId) {
         : 'Restore is queued, but its local recovery state needs repair. Refresh and retry.');
       return;
     }
+    const stock = unstock ? _kjrApplyUnstock(restored, unstock) : null;
     DB[originalTable].push(restored);
     // Keep the exact Trash snapshot and tombstone locally until the server
     // acknowledges this CAS restore. A reload can therefore reconstruct the
@@ -13864,10 +13876,13 @@ async function restoreFromTrash(trashId) {
     saveData();
     _kjrRerenderTable(originalTable);
     clLog('restore', originalTable, restored.name || restored.product || restored.id, _clSummary(originalTable, restored) || 'restored from trash');
-    toastInfo('Restore queued locally. Waiting for server confirmation…'); // not confirmed yet: the neutral note, 'Restore synced' is the tick that follows (v3.94)
+    if (stock) _kjrFinishStock(stock.done);
+    if (stock && stock.note) toastInfo(stock.note);
+    else toastInfo('Restore queued locally. Waiting for server confirmation…'); // not confirmed yet: the neutral note, 'Restore synced' is the tick that follows (v3.94)
     renderTrash(false);
     return;
   }
+  let stock = null; // set when a restored sale may take its item out of stock again
   // Saved-chart restoration is special - re-add to localStorage
   if (originalTable === 'savedChart') {
     const charts = loadSavedCharts();
@@ -13911,6 +13926,8 @@ async function restoreFromTrash(trashId) {
     // way back in so restoring an old singles row can't reintroduce the
     // legacy short form after the one-shot migration flag has already burned.
     if (originalTable === 'singles') item.condition = canonicalCondition(item.condition);
+    const unstock = originalTable === 'sales' ? await _kjrAskUnstock(item, entry.data.reason) : null;
+    if (unstock === false) return;
     // Restore is a newer, explicit write for the same id. Cancel any failed
     // delete retry before queuing the upsert, otherwise a later retry could
     // silently delete the row again after it was restored.
@@ -13926,6 +13943,7 @@ async function restoreFromTrash(trashId) {
     // an older confirmed-delete tombstone can then distinguish this explicit
     // restore from a stale same-row upsert, including across devices.
     item._restoreToken = restoreToken;
+    stock = unstock ? _kjrApplyUnstock(item, unstock) : null;
     DB[originalTable].push(item);
     markDirty(originalTable, item.id);
     saveData();
@@ -13965,11 +13983,13 @@ async function restoreFromTrash(trashId) {
       }
       const extra = _clSummary(originalTable, item) || 'restored from trash';
       clLog('restore', originalTable, item.name || item.product || item.title || item.id, extra);
+      if (stock) _kjrFinishStock(stock.done);
       toast('Restored locally - cloud sync will retry');
       renderTrash(false);
       return;
     }
   }
+  if (stock) _kjrFinishStock(stock.done);
   if (!await hardDeleteTrashEntry(trashId)) {
     toastError('Restore completed, but its Trash entry could not be deleted.');
     return;
@@ -13978,7 +13998,8 @@ async function restoreFromTrash(trashId) {
     ? ('chart "' + (item.title || 'untitled') + '"')
     : (_clSummary(originalTable, item) || 'restored from trash');
   clLog('restore', originalTable, item.name || item.product || item.title || item.id, restoreExtra);
-  toast('Restored ✓');
+  if (stock && stock.note) toastInfo(stock.note);
+  else toast('Restored ✓');
   renderTrash(false);
 }
 
@@ -14081,6 +14102,173 @@ function renderTrash(forcePull) {
   });
 }
 
+// =========== PUT BACK IN STOCK (PKMN-86) ===========
+// Every linked sale is one unit. A box or pack sale since v4.13 also carries inventoryCost, its share of the row's total.
+const KJR_STOCK_STATUS = { singles: 'Available', slabs: 'Available', etbs: 'In Stock', boosterBoxes: 'Unopened Stock', boosterPacks: 'Sealed' };
+// Trash reasons of a sale whose removal returned its item to stock, so a restore may take it out again.
+const KJR_RESTOCK_REASONS = ['restocked', 'item-re-availed'];
+
+function _kjrStockCents(value) {
+  const n = parseFloat(value);
+  return Number.isFinite(n) ? Math.round((n + Number.EPSILON) * 100) : null;
+}
+function _kjrStockUnitCents(sale) { return Math.max(0, _kjrStockCents(sale.inventoryCost) || 0); }
+function _kjrStockHasCost(sale) { return _kjrStockCents(sale.inventoryCost) !== null; }
+function _kjrStockQty(row) {
+  const n = row.qty == null || row.qty === '' ? 1 : Number(row.qty);
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+function _kjrStockLink(sale) {
+  const table = sale && sale.inventoryTable;
+  if (!sale || !sale.inventoryId || !Object.prototype.hasOwnProperty.call(KJR_STOCK_STATUS, table)) return null;
+  return { table, id: sale.inventoryId, row: (DB[table] || []).find(r => r.id === sale.inventoryId) || null };
+}
+function _kjrStockName(row, sale) { return (row && (row.name || row.product)) || sale.product || 'This item'; }
+
+// Pure. One entry per inventory row these sales can go back to: { table, id, name, saleIds, before, after, fields }.
+function kjrRestockPlan(sales) {
+  const groups = new Map();
+  (sales || []).forEach(sale => {
+    const link = _kjrStockLink(sale);
+    if (!link || !link.row) return;
+    const key = link.table + '/' + link.id;
+    if (!groups.has(key)) groups.set(key, { ...link, sales: [] });
+    groups.get(key).sales.push(sale);
+  });
+  const plan = [];
+  groups.forEach(({ table, id, row, sales: linked }) => {
+    if (kjrDealerControlledRow(table, row)) return;
+    const status = String(row.status || 'Available');
+    const sold = status.toLowerCase() === 'sold';
+    if (!sold && !kjrIsActiveStatus(table, status)) return; // opened, traded
+    const costed = table === 'boosterBoxes' || table === 'boosterPacks' ? linked.filter(_kjrStockHasCost) : [];
+    // A box sale from before v4.13 sold the whole row and left its quantity and total as they were.
+    const wholeBox = table === 'boosterBoxes' && !costed.length;
+    const counted = table === 'boosterBoxes' && costed.length ? costed : linked;
+    const fields = sold ? { status: KJR_STOCK_STATUS[table] } : {};
+    let before = 0, after = 1;
+    if (table === 'slabs' || table === 'etbs' || wholeBox) {
+      if (!sold) return;
+      if (wholeBox) after = _kjrStockQty(row);
+      if (!after) return;
+    } else {
+      before = sold ? 0 : _kjrStockQty(row);
+      if (before === null) return;
+      after = before + counted.length;
+      fields.qty = after;
+      const total = _kjrStockCents(row.totalPrice);
+      if (costed.length && total !== null) {
+        fields.totalPrice = costed.reduce((sum, sale) => sum + _kjrStockUnitCents(sale), sold ? 0 : total) / 100;
+      }
+    }
+    plan.push({ table, id, name: _kjrStockName(row, counted[0]), saleIds: counted.map(sale => sale.id), before, after, fields });
+  });
+  return plan;
+}
+
+// Pure. The reverse for one unit: { table, id, name, eligible, before, after, fields }. Null for an unlinked sale.
+function kjrUnstockPlan(sale) {
+  const link = _kjrStockLink(sale);
+  if (!link) return null;
+  const { table, id, row } = link;
+  const plan = { table, id, name: _kjrStockName(row, sale), eligible: false };
+  const qty = row && !kjrDealerControlledRow(table, row) ? _kjrSaleAvailableQty(table, row) : 0;
+  if (!qty) return plan;
+  const costed = (table === 'boosterBoxes' || table === 'boosterPacks') && _kjrStockHasCost(sale);
+  const whole = table === 'slabs' || table === 'etbs' || (table === 'boosterBoxes' && !costed);
+  const after = whole ? 0 : qty - 1;
+  const fields = {};
+  if (after >= 1) {
+    fields.qty = after;
+    const total = _kjrStockCents(row.totalPrice);
+    if (costed && total !== null) fields.totalPrice = Math.max(0, total - _kjrStockUnitCents(sale)) / 100;
+  } else {
+    fields.status = 'Sold';
+    if (table === 'boosterPacks') fields.qty = 0;
+  }
+  return { ...plan, eligible: true, before: qty, after, fields };
+}
+
+// Writes one planned row and marks it dirty. Returns the entry with its changelog line.
+function _kjrApplyStock(entry, why) {
+  const row = DB[entry.table].find(r => r.id === entry.id);
+  const { status, qty, totalPrice } = entry.fields;
+  const log = [];
+  if (status !== undefined) log.push('status: ' + (row.status || '∅') + ' → ' + status);
+  log.push(why);
+  if (qty !== undefined && qty !== _kjrStockQty(row)) log.push('qty: ' + (row.qty ?? '∅') + ' → ' + qty);
+  if (totalPrice !== undefined) log.push('total: S$' + row.totalPrice + ' → S$' + totalPrice);
+  Object.assign(row, entry.fields);
+  markDirty(entry.table, entry.id);
+  return { ...entry, log: log.join(' · ') };
+}
+
+function _kjrFinishStock(entries) {
+  entries.forEach(entry => clLog('edit', entry.table, entry.name, entry.log));
+  new Set(entries.map(entry => entry.table)).forEach(table => _kjrRerenderTable(table));
+  if (entries.length) renderDashboard();
+}
+
+// Asked before any Trash write. Returns the plan to apply, null to delete the sales only, false to stop the delete.
+async function _kjrAskRestock(sales) {
+  const plan = kjrRestockPlan(sales);
+  if (!plan.length) return null;
+  const lines = plan.slice(0, 5).map(p => esc(p.name) + ': ' + p.before + ' in stock now, ' + p.after + ' after');
+  if (plan.length > 5) lines.push('and ' + (plan.length - 5) + ' more');
+  if (!await kjrConfirm('<strong>Put back in stock?</strong>\n\n' + lines.join('\n'), { ok: 'Put back', cancel: 'Leave as sold' })) return null;
+  for (const p of plan) {
+    if (_kjrSalePendingChange(p.table, DB[p.table].find(r => r.id === p.id))) return false;
+    // A restored sale still waiting to sync has its own transaction.
+    if (p.saleIds.some(id => _kjrSalePendingChange('sales', { id }))) return false;
+  }
+  return plan;
+}
+
+// Call in the same synchronous step that removes the sales. Rebuilt from the live rows, so a change made meanwhile is respected.
+// A sale already gone (a second tap on Delete) puts nothing back.
+function _kjrApplyRestock(asked) {
+  const wanted = new Set(asked.flatMap(p => p.saleIds));
+  const sales = DB.sales.filter(sale => wanted.has(sale.id));
+  const key = p => p.table + '/' + p.id;
+  const askedKeys = new Set(asked.map(key));
+  const done = kjrRestockPlan(sales).filter(p => askedKeys.has(key(p))).map(p => _kjrApplyStock(p, 'back in stock (sale deleted)'));
+  const doneKeys = new Set(done.map(key));
+  const skipped = asked.filter(p => !doneKeys.has(key(p)) && sales.some(sale => p.saleIds.includes(sale.id))).map(p => p.name);
+  return { done, skipped };
+}
+
+function _kjrRestockNote(result) {
+  const units = result.done.reduce((sum, p) => sum + p.after - p.before, 0);
+  const note = [];
+  if (units) note.push(units + (units === 1 ? ' item' : ' items') + ' back in stock');
+  if (result.skipped.length) note.push('stock left as it is for ' + result.skipped.join(', '));
+  return note.join(' · ');
+}
+
+function _kjrNotInStockNote(name) { return 'Sale restored. ' + name + ' is not in stock, so stock was left as it is.'; }
+
+// Asked before a restore queues anything. Returns { take, note }, null when stock is not in question, false to stop the restore.
+async function _kjrAskUnstock(sale, reason) {
+  if (!KJR_RESTOCK_REASONS.includes(reason) || DB.sales.some(s => s.id === sale.id)) return null;
+  const plan = kjrUnstockPlan(sale);
+  if (!plan) return null;
+  if (!plan.eligible) return { take: false, note: _kjrNotInStockNote(plan.name) };
+  const msg = '<strong>Take it out of stock again?</strong>\n\n' + esc(plan.name) + ': ' + plan.before + ' in stock now, ' + plan.after + ' after';
+  if (!await kjrConfirm(msg, { ok: 'Take out', cancel: 'Leave in stock' })) return null;
+  if (_kjrSalePendingChange(plan.table, DB[plan.table].find(r => r.id === plan.id))) return false;
+  return { take: true, note: '' };
+}
+
+// Call in the same synchronous step that pushes the sale back, re-planned from the live row.
+function _kjrApplyUnstock(sale, answer) {
+  const result = { done: [], note: answer.note };
+  if (!answer.take || DB.sales.some(s => s.id === sale.id)) return result;
+  const plan = kjrUnstockPlan(sale);
+  if (plan && plan.eligible) result.done.push(_kjrApplyStock(plan, 'taken out of stock (sale restored)'));
+  else result.note = _kjrNotInStockNote(plan ? plan.name : sale.product || 'This item');
+  return result;
+}
+
 // ── Hook deletions to send to trash ──
 
 async function deleteItem(id, table) {
@@ -14100,7 +14288,11 @@ async function deleteItem(id, table) {
     );
   }
 
-  if (!await sendToTrash(table, item, 'single')) return;
+  // A deleted sale can put its item back (PKMN-86).
+  const restock = table === 'sales' ? await _kjrAskRestock([item]) : null;
+  if (restock === false) return;
+
+  if (!await sendToTrash(table, item, restock ? 'restocked' : 'single')) return;
   let linkedTrashReady = false;
   if (voidLinkedSales) {
     linkedTrashReady = await sendBatchToTrash('sales', linkedSales, 'linked-item-deleted');
@@ -14125,6 +14317,9 @@ async function deleteItem(id, table) {
     renderSales();
   }
 
+  // Same step as the sale's removal, so one Undo reverses both.
+  const restocked = restock ? _kjrApplyRestock(restock) : null;
+
   // ── Optimistic update: remove from UI immediately ──
   // Focus (v3.74): note where the row sits in the list before it goes, and hand focus to the row that takes its place once the
   // list is redrawn. Reads and focuses only, nothing here touches the data path below.
@@ -14135,11 +14330,12 @@ async function deleteItem(id, table) {
   if (table === 'slabs') renderSlabs();
   if (table === 'sales') renderSales();
   if (focusPlan && typeof kjrDeleteFocusRestore === 'function') kjrDeleteFocusRestore(focusPlan);
-  toast('Moved to trash · view in 🗑 tab');
+  toast('Moved to trash · ' + ((restocked && _kjrRestockNote(restocked)) || 'view in 🗑 tab'), restocked && restocked.skipped.length ? 6000 : undefined);
   // Snapshot the row's full field set so the changelog records what was
   // moved to trash. If the trash auto-purges after 30d, the changelog
   // still has the audit trail of what existed.
   clLog('delete', table, item.name || item.product || id, _clSummary(table, item));
+  if (restocked) _kjrFinishStock(restocked.done);
 
   await _runPreflightedDeletes(deleteTargets);
 }
@@ -24437,7 +24633,8 @@ function kjrConfirm(msg, opts) {
       resolve(val);
     };
     entry.finish = finish;
-    const onClose = () => finish(false);
+    // close() fires its event a task later, so the last prompt's can land after the next one has opened. Only a closed dialog is a "no".
+    const onClose = () => { if (!dlg.open) finish(false); };
     const onBackdrop = (e) => { if (e.target === dlg) finish(false); };
     okBtn.onclick = () => finish(true);
     cancelBtn.onclick = () => finish(false);

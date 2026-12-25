@@ -364,7 +364,8 @@ test('toast: toastInfo has three callers, the pacing gate, the card refresh and 
     const from = Math.max(code.lastIndexOf('\nasync function ', i), code.lastIndexOf('\nfunction ', i));
     callers.push(code.slice(from).match(/^\n(?:async )?function (\w+)/)[1]);
   }
-  assert.deepEqual(callers, ['restoreFromTrash', '_kjrPptPace', 'refreshPrice'], 'in the order they sit in the file; a message that is not started-and-not-finished is not on this list');
+  // restoreFromTrash calls it three times: the queued note, and on each path the note that a restored sale left stock as it was (PKMN-86)
+  assert.deepEqual(callers, ['restoreFromTrash', 'restoreFromTrash', 'restoreFromTrash', '_kjrPptPace', 'refreshPrice'], 'in the order they sit in the file; a message that is not started-and-not-finished is not on this list');
   for (const file of ['features.js', 'dealer-money.js', 'dealer-desk.js', 'dealer-ui.js', 'dealer-store.js', 'dealer-production-ui.js']) {
     assert.doesNotMatch(fs.readFileSync(ROOT + '/' + file, 'utf8'), /toastInfo\(/, file + ' never uses it');
   }

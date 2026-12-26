@@ -5443,7 +5443,431 @@ function _applyMutationAcknowledgement(operation, result) {
   return { key, id: operation.id, tokens, acknowledgedBytesStillCurrent };
 }
 
+// =========== CANCELLED TRANSACTION (PKMN-92) ===========
+// One refused row means the server committed nothing of a queued sale or eBay completion. Its new rows are removed (a copy stays in the Changelog)
+// and its other rows go back to their state before it, field by field: a field edited since keeps the edit. The refused rows take the server copy.
+// A small durable record of the cancellation lets another open tab do the same to its own memory.
+const MUTATION_CANCEL_PREFIX = '_kjrMutationCancelV1:';
+const MUTATION_CANCEL_KEEP_MS = 7 * 86400000;
+const _settledCancels = new Map(); // record key to its stored text, once this tab has acted on it. A sale brought back later by an import is a new one.
+const KJR_STOCK_FIELDS = ['status', 'qty', 'totalPrice'];
+
+function _mutationGroupQueued(mutationId) {
+  try { return localStorage.getItem(PENDING_MUTATION_GROUP_KEY_PREFIX + mutationId) !== null; }
+  catch (_) { return false; }
+}
+
+// Pure. A row's data once these sales took a unit each, the same sums as cmdConfirmSell.
+function _kjrDataAfterSales(table, data, sales) {
+  if (!sales.length) return data;
+  const next = { ...data };
+  const left = _kjrSaleAvailableQty(table, data) - sales.length;
+  if (left >= 1) {
+    next.qty = left;
+    const total = _kjrStockCents(data.totalPrice);
+    if ((table === 'boosterBoxes' || table === 'boosterPacks') && total > 0) {
+      next.totalPrice = Math.max(0, total - sales.reduce((sum, sale) => sum + _kjrStockUnitCents(sale), 0)) / 100;
+    }
+  } else {
+    next.status = 'Sold';
+    if (table === 'boosterPacks') next.qty = 0;
+  }
+  return next;
+}
+
+// Pure. The row with each transaction taken back, newest first. steps: { base, before, gone }, gone being its sales the user has deleted since,
+// whose units stay sold.
+function _mutationRollbackRow(table, row, steps) {
+  const next = JSON.parse(JSON.stringify(row));
+  const gone = [];
+  for (const step of steps) {
+    const from = _kjrDataAfterSales(table, step.base, gone);
+    gone.push(...step.gone);
+    const to = _kjrDataAfterSales(table, step.before, gone);
+    for (const field of new Set([...Object.keys(from), ...Object.keys(to)])) {
+      if (_mutationDataEqual(from[field], to[field]) || !_mutationDataEqual(next[field], from[field])) continue;
+      if (Object.prototype.hasOwnProperty.call(to, field)) next[field] = JSON.parse(JSON.stringify(to[field]));
+      else delete next[field];
+    }
+  }
+  return next;
+}
+
+// What cancelling these groups, newest first, does to each of their rows in this tab. answered: the rows of the last group the server refused.
+function _mutationCancelPlan(groups, answered, goneSales) {
+  const entries = new Map();
+  groups.forEach((group, index) => {
+    const goneFor = (key, id) => group.operations.filter(op => op.table === 'sales' && goneSales.has(op.id) &&
+      op.data.inventoryTable === key && op.data.inventoryId === id).map(op => op.data);
+    for (const planEntry of _mutationReplayPlan(group)) {
+      const { op, before, key } = planEntry;
+      const target = op.table + '/' + op.id;
+      const entry = entries.get(target) || { key, id: op.id, target, steps: [], known: [],
+        live: DB[key].find(row => row.id === op.id) || null };
+      entries.set(target, entry);
+      entry.planEntry = planEntry;
+      entry.created = !before.present;
+      entry.answered = index === groups.length - 1 && answered.has(target);
+      entry.name = (entry.live && (entry.live.name || entry.live.product)) || op.data.name || op.data.product || op.id;
+      entry.known.push(op.data);
+      if (before.present) entry.known.push(before.data);
+      if (before.present && !entry.answered) entry.steps.push({ base: op.data, before: before.data, gone: goneFor(key, op.id) });
+    }
+  });
+  const removed = new Set([...entries.values()].filter(entry => entry.created && !entry.answered).map(entry => entry.key + '/' + entry.id));
+  for (const entry of entries.values()) {
+    if (!entry.live) continue;
+    const { key, live, steps } = entry;
+    const next = entry.next = _mutationRollbackRow(key, live, steps);
+    // The links an eBay completion left on its purchase are local only, so the group does not carry them.
+    if (Array.isArray(next._linkedInventory)) {
+      next._linkedInventory = next._linkedInventory.filter(link => !removed.has(link.table + '/' + link.id));
+      if (!next._linkedInventory.length) delete next._linkedInventory;
+    }
+    if (!steps.length) continue;
+    const first = steps[steps.length - 1].before;
+    entry.kept = KJR_STOCK_FIELDS.some(field => steps.some(step => !_mutationDataEqual(step.base[field], step.before[field])) &&
+      !_mutationDataEqual(next[field], first[field]));
+    entry.back = !entry.kept || _kjrSaleAvailableQty(key, next) > _kjrSaleAvailableQty(key, live);
+  }
+  return [...entries.values()];
+}
+
+// One tick newer than the copy it replaces, so another tab's older copy loses in mergeIntoMemory while any later server stamp still wins.
+function _stampRolledBackRow(row) { row._updatedAt = new Date(_rowTime(row) + 1).toISOString(); }
+
+function _dirtyMarkerRow(marker) {
+  try { return JSON.parse(marker.rowJson) || null; } catch (_) { return null; }
+}
+
+function _dirtyMirrorTokens(key, id) {
+  try {
+    const tokens = JSON.parse(localStorage.getItem(DIRTY_LS_KEY))._revisions[key][id];
+    return Array.isArray(tokens) ? tokens : [];
+  } catch (_) { return []; }
+}
+
+// The dirty tokens the cancellation settles for one row: this tab's own, any tab's holding bytes it has dealt with, and the ones an earlier page
+// load left in the shared list without bytes. A new row keeps none, or it would count as waiting to upload for ever.
+function _mutationCancelTokens(entry) {
+  const tokens = _snapshotDirtyTokens(entry.key, entry.id, entry.live ? JSON.stringify(entry.live) : undefined);
+  const markers = _readDirtyV2Markers().filter(marker => marker.table === entry.key && marker.id === entry.id);
+  for (const marker of markers) {
+    if ((entry.created && !entry.answered) || entry.known.some(data =>
+      _operationMatchesDirtyMarker({ table: entry.planEntry.op.table, id: entry.id, data }, marker))) tokens.add(marker.token);
+  }
+  for (const token of _dirtyMirrorTokens(entry.key, entry.id)) if (!markers.some(marker => marker.token === token)) tokens.add(token);
+  return tokens;
+}
+
+function _captureMutationCancelState(groups, entries) {
+  const targets = new Set(entries.map(entry => entry.key + '/' + entry.id));
+  const markers = () => _readDirtyV2Markers().filter(marker => targets.has(marker.table + '/' + marker.id));
+  const storage = _snapshotStorageValues([
+    STORAGE_KEY, LS_VERSION_KEY, LS_VERSION_KEY + '_time', DIRTY_LS_KEY, PENDING_MUTATION_GROUPS_KEY, PENDING_TRASH_KEY,
+    SERVER_TOMBSTONES_KEY, CL_KEY, MUTATION_CANCEL_PREFIX + groups[groups.length - 1].mutation_id,
+    ...groups.map(group => PENDING_MUTATION_GROUP_KEY_PREFIX + group.mutation_id), ...markers().map(marker => marker.key),
+  ]);
+  if (!storage) return null;
+  return {
+    storage, markers,
+    rows: new Map(DIRTY_TABLE_KEYS.map(key => [key, (DB[key] || []).slice()])),
+    dirty: new Map(DIRTY_TABLE_KEYS.map(key => [key, new Set(_dirty[key])])),
+    revisions: new Map(DIRTY_TABLE_KEYS.map(key => [key, new Map(_dirtyRevisions[key])])),
+    synthetic: [..._syntheticDirtyRevisionTokens],
+    trash: JSON.parse(JSON.stringify(DB.trash || [])),
+    tombstones: _serverTombstones.slice(),
+  };
+}
+
+function _restoreMutationCancelState(state, recoveryKeys) {
+  for (const [key, rows] of state.rows) DB[key] = rows;
+  for (const [key, dirty] of state.dirty) _dirty[key] = dirty;
+  for (const [key, revisions] of state.revisions) _dirtyRevisions[key] = revisions;
+  _syntheticDirtyRevisionTokens.clear();
+  state.synthetic.forEach(token => _syntheticDirtyRevisionTokens.add(token));
+  DB.trash = state.trash;
+  _serverTombstones = state.tombstones;
+  // What this attempt added goes first, so the older bytes have their room back.
+  const added = recoveryKeys.concat(state.markers().map(marker => marker.key)
+    .filter(key => !state.storage.has(key) && key.startsWith(DIRTY_V2_PREFIX + _dirtyTabId + ':')));
+  const changed = [...state.storage].filter(([key, raw]) => {
+    try { return localStorage.getItem(key) !== raw; } catch (_) { return true; }
+  });
+  if (!_restoreStorageValues(new Map([...added.map(key => [key, null]), ...changed]))) {
+    setSyncStatus('error', 'Cancelled sale recovery needs repair', 'mutation');
+  }
+}
+
+function _mutationCancelNames(names) {
+  const unique = [...new Set(names)];
+  return unique.slice(0, 3).join(', ') + (unique.length > 3 ? ' and ' + (unique.length - 3) + ' more' : '');
+}
+
+function _mutationCancelNote(groups, entries, conflicts) {
+  const refused = entries.filter(entry => entry.answered).map(entry => '"' + entry.name + '"');
+  const cause = _mutationCancelNames(refused) + (new Set(refused).size > 1 ? ' were ' : ' was ') +
+    (conflicts.some(conflict => !conflict.current) ? 'changed or deleted' : 'changed') + ' on another device.';
+  const sales = groups.filter(group => group.operations.some(op => op.table === 'sales')).length;
+  const stock = entries.filter(entry => entry.steps.length && !entry.answered && !entry.created && entry.live && entry.key !== 'ebayPurchases');
+  const back = stock.filter(entry => entry.back).map(entry => entry.name);
+  const kept = stock.filter(entry => entry.kept).map(entry => entry.name);
+  const note = [];
+  if (groups[groups.length - 1].operations.some(op => op.table === 'ebay_purchases')) {
+    const items = entries.filter(entry => entry.created && !entry.answered && entry.live && entry.key !== 'sales').length;
+    note.push('Purchase not completed: ' + cause);
+    if (items) note.push(items === 1 ? 'The 1 item it added was removed.' : 'The ' + items + ' items it added were removed.');
+    if (sales) note.push(sales === 1 ? 'A sale of its items was not recorded.' : sales + ' sales of its items were not recorded.');
+  } else note.push((sales > 1 ? sales + ' sales' : 'Sale') + ' not recorded: ' + cause);
+  if (back.length) note.push('Back in stock: ' + _mutationCancelNames(back) + '.');
+  if (kept.length) note.push('Check ' + _mutationCancelNames(kept) + ': ' + (new Set(kept).size > 1 ? 'they were' : 'it was') +
+    ' edited after the sale, so some of it was left as it is.');
+  if (sales) note.push((sales > 1 ? 'Log the sales again if they still stand.' : 'Log the sale again if it still stands.') + ' Details are in History.');
+  return note.join(' ');
+}
+
+// Readable from/to line for the Changelog.
+function _mutationRollbackLine(entry) {
+  const show = (field, value) => value == null || value === '' ? '∅' : (CL_CURRENCY_FIELDS.has(field) ? 'S$' : '') + value;
+  const line = (CL_FIELDS_BY_TABLE[entry.key] || []).filter(field => !_mutationDataEqual(entry.live[field], entry.next[field]))
+    .map(field => field + ': ' + show(field, entry.live[field]) + ' → ' + show(field, entry.next[field]));
+  line.push(entry.key === 'ebayPurchases' ? 'purchase not completed'
+    : entry.kept ? 'sale not recorded, some of it left as it is' : 'back in stock (sale not recorded)');
+  return line.join(' · ');
+}
+
+function _rerenderAfterMutationCancel(keys) {
+  try {
+    new Set(keys).forEach(key => _kjrRerenderTable(key));
+    renderDashboard();
+  } catch (error) { console.warn('[sync] redraw after a cancelled transaction failed:', error); }
+}
+
+// Settles a queued sale or eBay completion the server refused. All or nothing: a failed write puts memory and storage back and leaves the group
+// queued. The group key goes last, so a crash before that replays the group and ends here again. Returns { note }, or null when it stays queued.
+function _cancelMutationGroup(group, conflicts) {
+  const queued = _readMutationGroups();
+  const position = queued ? queued.findIndex(item => item.mutation_id === group.mutation_id) : -1;
+  if (position < 0) return null;
+  // A later group on any of these rows was built on a state that never existed, and the queue order means it was never sent. A Trash restore
+  // carries its own bytes and check, so it stays queued.
+  const groups = [group];
+  const touched = new Set(group.operations.map(op => op.table + '/' + op.id));
+  for (const later of queued.slice(position + 1)) {
+    if (!_mutationReplayPlan(later) || later.operations.some(op => op.type !== 'upsert') ||
+        !later.operations.some(op => touched.has(op.table + '/' + op.id))) continue;
+    later.operations.forEach(op => touched.add(op.table + '/' + op.id));
+    groups.unshift(later);
+  }
+  const answers = new Map(conflicts.map(conflict => [conflict.table + '/' + conflict.id, conflict]));
+  // A sale the user deleted while it waited can be back in the list after a reload, its delete marker still says so.
+  const gone = new Set(groups.flatMap(item => item.operations).filter(op => op.table === 'sales').map(op => op.id).filter(id => {
+    const sale = DB.sales.find(row => row.id === id);
+    return !sale || _deleteBlocksRow('sales', sale);
+  }));
+  const entries = _mutationCancelPlan(groups, answers, gone);
+  // The server has these new rows already, so the transaction did commit once and nothing is taken back. Each row keeps the ordinary notice.
+  const committed = entries.every(entry => entry.answered) && entries.some(entry => entry.created && answers.get(entry.target).current);
+  const state = _captureMutationCancelState(groups, entries);
+  if (!state) return null;
+  const recordKey = MUTATION_CANCEL_PREFIX + group.mutation_id;
+  let record;
+  const cleared = {};
+  _clRecoveryKeys = [];
+  try {
+    const need = (ok, what) => { if (!ok) throw new Error(what); };
+    const settle = (entry, tokens) => {
+      if (!cleared[entry.key]) cleared[entry.key] = new Map();
+      cleared[entry.key].set(entry.id, new Set([...(cleared[entry.key].get(entry.id) || []), ...tokens]));
+    };
+    const removed = entries.filter(entry => entry.created && !entry.answered);
+    const restored = entries.filter(entry => entry.live && !entry.created && !entry.answered);
+    const refused = entries.filter(entry => entry.answered);
+    for (const entry of [...removed, ...restored, ...refused]) settle(entry, _mutationCancelTokens(entry));
+
+    // 1. Recovery copies, including an edit of the same row waiting in another tab. A deleted sale has its Trash copy.
+    for (const entry of removed.filter(item => !gone.has(item.id))) {
+      const lead = entry.key === 'sales' ? 'sale not recorded, stock put back, copy kept here: ' : 'purchase not completed, new item removed, copy kept here: ';
+      const copies = entry.live ? [entry.next] : [];
+      for (const marker of _readDirtyV2Markers()) {
+        const row = marker.table === entry.key && marker.id === entry.id ? _dirtyMarkerRow(marker) : null;
+        if (row && ![...entry.known, ...copies.map(_stripInternalData)].some(data => _mutationDataEqual(_stripInternalData(row), data))) copies.push(row);
+      }
+      for (const copy of copies) {
+        const extra = lead + JSON.stringify({ id: entry.id, ..._stripInternalData(copy) });
+        if (_clRecoveryEntries().some(saved => saved.table === entry.key && saved.extra === extra)) continue;
+        need(clLog('conflict', entry.key, entry.name, extra) === true, 'recovery_copy_not_saved');
+      }
+    }
+    // tokens: the dirty tokens of the new rows, so a marker written for one of them later is known to be a new decision.
+    record = JSON.stringify({ ts: Date.now(), groups, answered: [...answers.keys()], gone: [...gone],
+      tokens: removed.flatMap(entry => [...cleared[entry.key].get(entry.id)]) });
+    localStorage.setItem(recordKey, record);
+    need(localStorage.getItem(recordKey) === record, 'cancel_record_not_saved');
+
+    // 2. Memory, then the refused rows, which write their own Changelog copy.
+    for (const entry of removed) DB[entry.key] = DB[entry.key].filter(row => row.id !== entry.id);
+    for (const entry of [...restored, ...refused.filter(item => item.steps.length && item.live)]) {
+      if (!entry.answered) _stampRolledBackRow(entry.next);
+      DB[entry.key] = DB[entry.key].map(row => row.id === entry.id ? entry.next : row);
+    }
+    for (const entry of refused) {
+      const resolution = _resolveSyncConflict(answers.get(entry.target), entry.planEntry.op, entry.planEntry, !committed);
+      need(resolution.ok, 'conflict_not_settled');
+      settle(entry, resolution.tokens);
+    }
+    need(_persistInventoryCacheDirect('Conflict rollback could not be saved'), 'cache_not_saved');
+
+    // 3. A fresh token carries the restored bytes, then no marker of the cancelled state is left.
+    for (const entry of restored) {
+      markDirty(entry.key, entry.id, entry.next);
+      const saved = JSON.parse(localStorage.getItem(_dirtyV2Key(_dirtyRevisions[entry.key].get(entry.id))) || 'null');
+      need(saved && saved.rowJson === JSON.stringify(entry.next), 'dirty_marker_not_saved');
+      for (const { key, ...marker } of _readDirtyV2Markers()) {
+        if (marker.table !== entry.key || marker.id !== entry.id || marker.token === saved.token ||
+            cleared[entry.key].get(entry.id).has(marker.token)) continue;
+        const row = _dirtyMarkerRow(marker);
+        if (!row) continue;
+        const raw = JSON.stringify({ ...marker, rowJson: JSON.stringify(_mutationRollbackRow(entry.key, row, entry.steps)) });
+        localStorage.setItem(key, raw);
+        need(localStorage.getItem(key) === raw, 'dirty_marker_not_saved');
+      }
+    }
+    _persistDirty(cleared);
+    for (const [key, rows] of Object.entries(cleared)) for (const [id, tokens] of rows) {
+      const left = _dirtyMirrorTokens(key, id);
+      need([...tokens].every(token => localStorage.getItem(_dirtyV2Key(token)) === null && !left.includes(token)), 'dirty_marker_not_cleared');
+    }
+    restored.forEach(entry => clLog('edit', entry.key, entry.name, _mutationRollbackLine(entry)));
+
+    // 4. Newest first, so whatever a crash leaves queued still starts from the group the server refused.
+    for (const item of groups) need(_removeMutationGroup(item.mutation_id), 'group_not_removed');
+  } catch (error) {
+    console.warn('[sync] cancelled transaction could not be settled and stays queued:', error);
+    _restoreMutationCancelState(state, _clRecoveryKeys);
+    return null;
+  } finally { _clRecoveryKeys = null; }
+  // Every Undo snapshot from before now holds the sale, the Sold rows, or the older copy of a refused row.
+  undoStack.length = 0;
+  redoStack.length = 0;
+  _settledCancels.set(recordKey, record);
+  _pruneMutationCancelRecords();
+  _rerenderAfterMutationCancel(entries.map(entry => entry.key));
+  return { note: committed ? '' : _mutationCancelNote(groups, entries, conflicts) };
+}
+
+function _readMutationCancelRecords() {
+  const records = [];
+  try {
+    const count = localStorage.length;
+    for (let index = 0; index < count; index++) {
+      const key = localStorage.key(index);
+      if (typeof key !== 'string' || !key.startsWith(MUTATION_CANCEL_PREFIX)) continue;
+      try {
+        const raw = localStorage.getItem(key);
+        const record = JSON.parse(raw);
+        if (record && ['answered', 'gone', 'tokens', 'groups'].every(field => Array.isArray(record[field])) &&
+            record.groups.length && record.groups.every(_mutationReplayPlan)) records.push({ ...record, key, raw });
+      } catch (_) { /* An unreadable record only loses the shortcut for other tabs. */ }
+    }
+  } catch (_) { return []; }
+  return records;
+}
+
+function _pruneMutationCancelRecords() {
+  try {
+    _readMutationCancelRecords().filter(record => !(Date.now() - record.ts < MUTATION_CANCEL_KEEP_MS))
+      .forEach(record => localStorage.removeItem(record.key));
+  } catch (_) { /* Tried again with the next cancellation. */ }
+}
+
+// A cancelled row can be brought back on purpose, by a version restore or an import. Then the server has confirmed it, which a cancelled row never
+// was, or it waits under a marker newer than the cancellation. elsewhere: only a marker of another tab counts.
+function _serverConfirmedRow(row) { return Number.isSafeInteger(row._serverVersion) && row._serverVersion >= 1; }
+function _returnedRowMarkers(record, key, id, elsewhere) {
+  return _readDirtyV2Markers().filter(marker => marker.table === key && marker.id === id && marker.createdAt > record.ts &&
+    !record.tokens.includes(marker.token) && !(elsewhere && marker.token.startsWith(_dirtyTabId + ':')) && _dirtyMarkerRow(marker))
+    .sort((left, right) => right.createdAt - left.createdAt);
+}
+
+// The new rows of a cancelled transaction, as another tab that still holds them may write them back.
+function _withoutCancelledRows(key, rows) {
+  for (const record of _readMutationCancelRecords()) {
+    const removed = new Set(record.groups.flatMap(group => group.operations.filter((op, index) => !group.before_states[index].present &&
+      _dbKey(op.table) === key && !record.answered.includes(op.table + '/' + op.id)).map(op => op.id)));
+    rows = rows.filter(row => !removed.has(row.id) || _serverConfirmedRow(row) || _returnedRowMarkers(record, key, row.id).length);
+  }
+  return rows;
+}
+
+// Another tab cancelled a transaction whose new rows this tab still holds: do the same here, once, so neither the sale nor the Sold rows come back
+// from this tab's memory. An edit made here since stays, with a fresh token. At start-up everything came from storage, so only a new row that an
+// old tab wrote back can be stale. A row brought back on purpose stays. Returns the tables it changed.
+function _adoptCancelledMutations(atStart) {
+  const keys = new Set();
+  for (const record of _readMutationCancelRecords()) {
+    if (_settledCancels.get(record.key) === record.raw) continue;
+    if (atStart && _mutationGroupQueued(record.groups[record.groups.length - 1].mutation_id)) {
+      // The tab went away half way. The group is still queued and will be settled again.
+      try { localStorage.removeItem(record.key); } catch (_) {}
+      continue;
+    }
+    _settledCancels.set(record.key, record.raw);
+    const entries = _mutationCancelPlan(record.groups, new Set(record.answered), new Set(record.gone)).filter(entry => entry.live);
+    const stale = entries.filter(entry => entry.created && !entry.answered && !_serverConfirmedRow(entry.live) &&
+      !(atStart && _returnedRowMarkers(record, entry.key, entry.id).length));
+    if (!stale.length) continue;
+    const cleared = {};
+    const settle = entry => {
+      if (!cleared[entry.key]) cleared[entry.key] = new Map();
+      cleared[entry.key].set(entry.id, _mutationCancelTokens(entry));
+      keys.add(entry.key);
+    };
+    for (const entry of stale) {
+      settle(entry);
+      const returned = _returnedRowMarkers(record, entry.key, entry.id, true);
+      if (returned.length) {
+        // Brought back in another tab, whose marker stays. Only this tab's old copy and token go.
+        returned.forEach(marker => cleared[entry.key].get(entry.id).delete(marker.token));
+        DB[entry.key] = DB[entry.key].map(row => row.id === entry.id ? _dirtyMarkerRow(returned[0]) : row);
+      } else DB[entry.key] = DB[entry.key].filter(row => row.id !== entry.id);
+    }
+    for (const entry of atStart ? [] : entries.filter(item => !item.created || item.answered)) {
+      const { key, id, live, next } = entry;
+      if (entry.answered) {
+        // The other tab has the server copy. This one only has to stop offering its Sold copy.
+        if (_mutationDataMatchesRow(entry.planEntry.op, live)) settle(entry);
+        continue;
+      }
+      if (_mutationDataEqual(_stripInternalData(live), _stripInternalData(next))) continue;
+      _stampRolledBackRow(next);
+      DB[key] = DB[key].map(row => row.id === id ? next : row);
+      const token = _dirtyRevisions[key].get(id);
+      if (_dirty[key].has(id) && token && !_syntheticDirtyRevisionTokens.has(token)) markDirty(key, id, next);
+      keys.add(key);
+    }
+    _persistDirty(cleared);
+    undoStack.length = 0;
+    redoStack.length = 0;
+  }
+  return [...keys];
+}
+
+// The messages of cancelled transactions, in one toast as the slot holds only one. In a hidden tab they wait until somebody looks at it. The
+// Changelog has the lasting copy.
+const _heldCancelNotes = [];
+function _showMutationCancelNotes() {
+  if (!_heldCancelNotes.length || document.hidden || typeof toast !== 'function') return;
+  toast(_heldCancelNotes.splice(0).join(' '), 15000, true);
+}
+document.addEventListener('visibilitychange', _showMutationCancelNotes);
+
 async function _flushMutationGroups() {
+  try { return await _flushMutationGroupsBody(_heldCancelNotes); }
+  finally { _showMutationCancelNotes(); }
+}
+
+async function _flushMutationGroupsBody(notes) {
   if (isLocalhostPreview()) return true;
   const groups = _readMutationGroups();
   if (!groups) {
@@ -5452,6 +5876,8 @@ async function _flushMutationGroups() {
     return false;
   }
   for (const group of groups) {
+    // Cancelled with an earlier group, or settled by another tab, since the queue was read.
+    if (!_mutationGroupQueued(group.mutation_id)) continue;
     const plan = _mutationReplayPlan(group);
     if (!plan) {
       console.warn('[sync] Pending mutation is invalid; no data was sent and the transaction remains queued');
@@ -5520,8 +5946,7 @@ async function _flushMutationGroups() {
           [PENDING_TRASH_KEY, pendingTrashStorageBefore],
         ]));
       }
-    } else {
-      const conflictKeys = new Set(outcome.conflicts.map(item => item.table + '/' + item.id));
+    } else if (group.operations.some(op => op.type === 'restore')) {
       for (const conflict of outcome.conflicts) {
         const planEntry = plan.find(entry => entry.op.table === conflict.table && entry.op.id === conflict.id);
         const op = planEntry && planEntry.op;
@@ -5530,27 +5955,19 @@ async function _flushMutationGroups() {
         if (!cleared[resolution.key]) cleared[resolution.key] = new Map();
         cleared[resolution.key].set(op.id, resolution.tokens);
       }
-      // The mutation is one transaction. A companion create in Quick Sale was
-      // not committed when its inventory CAS conflicted, so remove that
-      // optimistic local row instead of later uploading an orphan sale alone.
-      for (const op of group.operations) {
-        if (conflictKeys.has(op.table + '/' + op.id) || op.type !== 'upsert' || op.expected_version !== 0) continue;
-        const key = _dbKey(op.table);
-        if (!Array.isArray(DB[key])) continue;
-        const row = DB[key].find(item => item.id === op.id);
-        if (!row) continue;
-        if (!cleared[key]) cleared[key] = new Map();
-        cleared[key].set(op.id, _snapshotDirtyTokens(key, op.id, JSON.stringify(row)));
-        const latest = { id: op.id, ..._stripInternalData(row) };
-        if (typeof clLog !== 'function' || clLog('conflict', key,
-            latest.product || latest.name || op.id,
-            'atomic mutation cancelled, latest local create preserved here: ' + JSON.stringify(latest)) !== true) {
-          handled = false;
-          continue;
-        }
-        DB[key] = DB[key].filter(item => item.id !== op.id);
-      }
       if (!_persistInventoryCacheDirect('Conflict rollback could not be saved')) handled = false;
+    } else if (!_mutationGroupQueued(group.mutation_id)) {
+      // Another tab had the same answer first and has settled it.
+      _rerenderAfterMutationCancel(_adoptCancelledMutations());
+      continue;
+    } else {
+      const cancelled = _cancelMutationGroup(group, outcome.conflicts);
+      if (cancelled) {
+        if (cancelled.note) notes.push(cancelled.note);
+        _syncDiagRecordSuccess('mutation', { clearFailure: false });
+        continue;
+      }
+      handled = false;
     }
     if (!handled) {
       _syncDiagRecordFailure('mutation', 'Pending sync transaction needs repair');
@@ -5745,7 +6162,8 @@ function _adoptIdenticalServerCopy(conflict, operation, recovery, key, index) {
   return { ok: true, key, tokens, preserveTrash: false, quiet: true };
 }
 
-function _resolveSyncConflict(conflict, operation, recovery) {
+// quiet: the caller settles a whole transaction, and shows one message and redraws once at the end.
+function _resolveSyncConflict(conflict, operation, recovery, quiet) {
   if (!_validConflict(conflict) || !operation ||
       conflict.table !== operation.table || conflict.id !== operation.id) return { ok: false };
   const key = _dbKey(conflict.table);
@@ -5823,8 +6241,10 @@ function _resolveSyncConflict(conflict, operation, recovery) {
       DB.trash.push(recoverySnapshot);
     }
   }
-  if (typeof toastError === 'function') toastError('Sync conflict on "' + label + '": the server copy was restored. Your latest local change is in Changelog.');
-  _kjrRerenderTable(key);
+  if (!quiet) {
+    if (typeof toastError === 'function') toastError('Sync conflict on "' + label + '": the server copy was restored. Your latest local change is in Changelog.');
+    _kjrRerenderTable(key);
+  }
   return { ok: true, key, tokens, preserveTrash: !!recoverySnapshot };
 }
 
@@ -5854,6 +6274,8 @@ async function _flushDirtyToSupabaseBody() {
   // upsert from stale resurrection. Keep rows visible and dirty, but freeze
   // every outbound inventory write until the state is repaired.
   if (!_deleteStateAllowsCloudWrites()) return { status: 'blocked', confirmed: false };
+  const adopted = _adoptCancelledMutations();
+  if (adopted.length) _rerenderAfterMutationCancel(adopted);
   if (!await _flushMutationGroups()) return { status: 'blocked', confirmed: false };
   const groupedRows = _pendingMutationRowKeys();
   if (!groupedRows) {
@@ -6671,6 +7093,7 @@ async function initDB() {
     if (!shownLocal) showPage('dashboard');
     shownLocal = true;
   }
+  _adoptCancelledMutations(true);
 
   if (!shownLocal) {
     if (main) main.innerHTML = '<div class="hig-loading"><div class="hig-spinner"></div><div class="hig-loading-text">Loading inventory from cloud…</div></div>';
@@ -6859,7 +7282,7 @@ function _rowTime(row) {
 }
 function mergeIntoMemory(key, incomingRows) {
   if (!Array.isArray(incomingRows)) return;
-  incomingRows = _withoutPendingDeletes(_tblName(key), incomingRows);
+  incomingRows = _withoutCancelledRows(key, _withoutPendingDeletes(_tblName(key), incomingRows));
   const mineById = new Map((DB[key] || []).map(r => [r.id, r]));
   for (const inRow of incomingRows) {
     const mine = mineById.get(inRow.id);
@@ -7043,6 +7466,8 @@ window.addEventListener('storage', (e) => {
     if (e.key === STORAGE_KEY && e.newValue) {
       const incoming = JSON.parse(e.newValue);
       const keys = ['singles','slabs','sales','etbs','boosterBoxes','boosterPacks','ebayPurchases'];
+      // Before the merge, which would take the other tab's rolled-back row over an edit made here (PKMN-92).
+      if (_adoptCancelledMutations().length) { clearTimeout(_saveTimer); _saveTimer = setTimeout(_flushDirtyToSupabase, 1000); }
       for (const k of keys) mergeIntoMemory(k, _withoutPendingDeletes(_tblName(k), incoming[k]));
       // Reload and reconcile row by row. Durable marker removal can clear a
       // stale foreign obligation, while a new current-tab token remains safe.
@@ -9576,6 +10001,7 @@ function cmdConfirmSell() {
 const CL_KEY = 'pokeinv_changelog';
 const CL_LIMIT = 500;
 const CL_RECOVERY_PREFIX = 'pokeinv_conflict_recovery_v1:';
+let _clRecoveryKeys = null; // while a transaction is being cancelled: the copies written, to take back if it fails (PKMN-92)
 
 function _clStoredEntries() {
   try {
@@ -9610,6 +10036,7 @@ function clLog(action, table, detail, extra) {
       const key = CL_RECOVERY_PREFIX + entry.id;
       const raw = JSON.stringify(entry);
       if (localStorage.getItem(key) !== null) throw new Error('recovery_key_collision');
+      if (_clRecoveryKeys) _clRecoveryKeys.push(key);
       localStorage.setItem(key, raw);
       recoveryDurable = localStorage.getItem(key) === raw;
       if (!recoveryDurable) return false;
@@ -10779,6 +11206,20 @@ function runHealthCheck(){
     F('fail', 'Sales', dups.length + ' sale records share the same id (ID collision).',
       'Inspect the changelog for the timestamp; delete one duplicate.', dups);
 
+  // Sold rows with no sale, and rows a cancelled sale may have left short (PKMN-92). Listed only, no fix button.
+  const unsold = kjrSoldWithoutSale();
+  if (unsold.sold.length)
+    F('warn', 'Sales', unsold.sold.length + ' item(s) are marked Sold with no sale recorded.',
+      'Some may be right, for example sold before sales were linked. If an item is still in stock, set its status back. If it was sold, log the sale. Nothing is changed for you.',
+      unsold.sold.map(({ table, row, why }) => ({ label: describe(row, table) + ' · ' + why, table, id: row.id })));
+  if (unsold.short.length)
+    F('warn', 'Sales', unsold.short.length + ' item(s) may be short in stock after a cancelled sale.',
+      'A sync conflict cancelled a sale but its units may not have gone back. Count the item and correct its quantity if needed. Ignore this if you already did.',
+      unsold.short.map(({ table, row, units }) => {
+        const qty = parseInt(row.qty, 10);
+        return { label: describe(row, table) + ' · qty ' + (Number.isNaN(qty) ? 1 : qty) + ' · ' + units + ' unit(s) from a cancelled sale', table, id: row.id };
+      }));
+
   // 2. Negative or absurd prices
   const negCost = [], absurdMkt = [];
   ['singles','slabs'].forEach(t => {
@@ -11765,6 +12206,70 @@ function kjrSealedPriceReview() {
   });
   return rows;
 }
+// Rows marked Sold with no sale behind them, and rows a cancelled sale may have left short (PKMN-92). An old sync bug could remove a new sale and
+// keep the stock change. Some Sold rows are right (sold before sales were linked), so this only lists. Pure: nothing is edited.
+function kjrSoldWithoutSale() {
+  const rowKey = (table, id) => table + '/' + id;
+  const sales = (DB.sales || []).filter(Boolean);
+  const saleIds = new Set(sales.map(s => s.id));
+  const linked = new Set(sales.map(s => rowKey(s.inventoryTable, s.inventoryId)));
+  const unlinkedNames = sales.filter(s => !s.inventoryId).map(s => String(s.product || '').trim().toLowerCase());
+  const trashed = new Set((DB.trash || []).map(t => t && t.data && t.data.originalTable === 'sales' && t.data.item)
+    .filter(Boolean).map(s => rowKey(s.inventoryTable, s.inventoryId)));
+
+  // This browser's Changelog. Only the faulty version's words count for a lost sale: the fixed one puts the stock back.
+  const copy = (entry, lead) => {
+    if (!entry.extra.startsWith(lead)) return null;
+    try { const data = JSON.parse(entry.extra.slice(lead.length)); return data && data.id ? data : null; } catch (_) { return null; }
+  };
+  const kept = [], lost = [];
+  clLoad().forEach(entry => {
+    if (entry.action !== 'conflict' || typeof entry.extra !== 'string' || !Number.isFinite(entry.ts)) return;
+    const own = copy(entry, 'server copy kept, attempted local change preserved here using the latest local bytes: ');
+    if (own) kept.push({ key: rowKey(entry.table, own.id), ts: entry.ts });
+    const sale = entry.table === 'sales' && copy(entry, 'atomic mutation cancelled, latest local create preserved here: ');
+    if (sale) lost.push({ key: rowKey(sale.inventoryTable, sale.inventoryId), id: sale.id, ts: entry.ts });
+  });
+  const evidence = new Map(); // row -> (sale id -> when it was cancelled), newest first
+  lost.forEach(({ key, id, ts }) => {
+    // The row conflicted at the same moment, so it kept the server copy and this sale took nothing from it
+    if (kept.some(k => k.key === key && Math.abs(k.ts - ts) <= 10000)) return;
+    if (!evidence.has(key)) evidence.set(key, new Map());
+    if (!evidence.get(key).has(id)) evidence.get(key).set(id, ts);
+  });
+
+  const sold = [[], [], [], []], short = []; // sold: one list per reason, strongest first
+  ['singles', 'slabs', 'etbs', 'boosterBoxes', 'boosterPacks'].forEach(table => {
+    (DB[table] || []).forEach(row => {
+      if (!row || kjrDealerControlledRow(table, row)) return;
+      const key = rowKey(table, row.id);
+      const cancelled = evidence.get(key);
+      if (String(row.status || '').toLowerCase() !== 'sold') {
+        // a slab or ETB is one item, so only rows with a quantity can be short
+        if (!cancelled || table === 'slabs' || table === 'etbs') return;
+        const units = [...cancelled.keys()].filter(id => !saleIds.has(id)).length;
+        if (units) short.push({ table, row, units });
+        return;
+      }
+      if (linked.has(key)) return;
+      const name = String(row.name || row.product || '').trim().toLowerCase();
+      let rank = 3, why = 'no sale found';
+      if (cancelled) {
+        const d = new Date(cancelled.values().next().value);
+        rank = 0;
+        why = 'its sale was cancelled by a sync conflict on ' + d.getDate() + ' ' + MONTHS_ABBR[d.getMonth()] + ' ' + d.getFullYear();
+      } else if (trashed.has(key)) {
+        rank = 1;
+        why = 'its sale is in Trash';
+      } else if (name && unlinkedNames.some(p => p === name || p.startsWith(name + ' '))) {
+        rank = 2;
+        why = 'a sale with the same name has no link to an item';
+      }
+      sold[rank].push({ table, row, why });
+    });
+  });
+  return { sold: sold.flat(), short };
+}
 
 function sortItems(items, table) {
   const s = sortState[table];
@@ -12333,7 +12838,7 @@ function toast(msg, dur=2800, isError=false) {
   // Double-rAF lets the reset paint before the animation starts
   requestAnimationFrame(() => requestAnimationFrame(() => {
     if (!bar) return;
-    const d = isError ? 6000 : dur;
+    const d = isError ? Math.max(6000, dur) : dur; // an error stays at least 6 seconds, longer when asked (PKMN-92)
     bar.style.transition = 'transform ' + d + 'ms linear';
     bar.style.transform  = 'scaleX(0)';
   }));
@@ -12343,7 +12848,7 @@ function toast(msg, dur=2800, isError=false) {
     if (t.hidePopover && t.matches(':popover-open')) { try { t.hidePopover(); } catch(e){} }
     clearTimeout(toastClassTimer);
     toastClassTimer = setTimeout(() => t.classList.remove('toast-error','toast-warn','toast-info'), 300);
-  }, isError ? 6000 : dur);
+  }, isError ? Math.max(6000, dur) : dur);
 }
 function toastError(msg) { toast(msg, 6000, true); }
 // A neutral note (v3.93): the info icon and colour where toast() draws the tick, which reads as done. For a message about something still going on, like the wait

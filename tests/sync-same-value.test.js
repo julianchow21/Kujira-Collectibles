@@ -381,8 +381,9 @@ test('same-value: a queued sale whose stock row matches the server keeps the ful
   assert.equal(app.ctx.DB.sales.some(item => item.id === 'sale_sv9'), false, 'the cancelled sale is rolled back');
   const log = conflictLog(app);
   assert.ok(log.some(entry => entry.extra.startsWith('server copy kept')), 'the stock conflict is still logged');
-  assert.ok(log.some(entry => entry.extra.startsWith('atomic mutation cancelled') && entry.extra.includes('sale_sv9')));
-  assert.equal(conflictToasts(app).length, 1, 'the toast is the only signal that the sale was rolled back');
+  assert.ok(log.some(entry => entry.extra.startsWith('sale not recorded, stock put back, copy kept here: ') && entry.extra.includes('sale_sv9')));
+  assert.equal(app.toasts.filter(message => message.startsWith('Sale not recorded: "Lapras 10" was changed on another device.')).length, 1,
+    'the toast is the only signal that the sale was rolled back');
 });
 
 test('same-value: a row deleted here while its upload was in flight keeps the full notice', async () => {

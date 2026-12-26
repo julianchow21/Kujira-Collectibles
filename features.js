@@ -5461,9 +5461,11 @@ function kjrInspectPriceLine(table, item, now) {
   // for a card that was checked today.
   var ts = typeof kjrPriceCheckedTs === 'function' ? kjrPriceCheckedTs(item) : 0;
   var ago = ts && typeof kjrOverviewCheckedText === 'function' ? kjrOverviewCheckedText(ts, now) : '';
-  // an old fuzzy PokemonPriceTracker match on a non-English single (kjrIsStaleEstimate, v3.85) is counted at cost, so the line says so
-  if (table !== 'slabs' && typeof kjrIsStaleEstimate === 'function' && kjrIsStaleEstimate(item)) {
-    return 'Old PokemonPriceTracker match, counted at cost until it is priced again';
+  // a stored price that is not counted (kjrIsStaleEstimate), so the line says why: a raw card price on a graded slab (v4.16), or an old
+  // fuzzy PokemonPriceTracker match on a non-English single (v3.85)
+  if (typeof kjrIsStaleEstimate === 'function' && kjrIsStaleEstimate(item)) {
+    return _kjrIsSlabRow(item) ? 'Raw card price, counted at cost until a graded price is found'
+      : 'Old PokemonPriceTracker match, counted at cost until it is priced again';
   }
   if (last && typeof last === 'object') {
     var text = kjrInspectSourceText(last.source) || 'Price source not recorded';

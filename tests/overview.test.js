@@ -268,6 +268,8 @@ const NOW_ISO = '2026-10-21T12:00:00Z';
 const agoDay = days => utcDayOf(new Date(NOW_ISO).getTime() - days * 86400000);
 // a card priced `days` days ago the way the price code leaves it: a dated history entry, the stored price equal to it
 const pricedAgo = (days, value, extra) => Object.assign({ costPrice: 10, marketPrice: value, priceHistory: [{ date: agoDay(days), price: value, source: 'TCGdex (TCGplayer)' }] }, extra || {});
+// the same for a slab, whose price is only counted when it is labelled with its grade (v4.16, PKMN-87): a TCGdex label on a slab is a raw card price
+const gradedAgo = (days, value, extra) => pricedAgo(days, value, Object.assign({ priceHistory: [{ date: agoDay(days), price: value, source: 'PPT (PSA 10)' }] }, extra || {}));
 const idsOf = rows => Array.from(rows, r => r.id);
 
 function staleFixture() {
@@ -286,10 +288,10 @@ function staleFixture() {
       single({ id: 'out-stale-ppt', language: 'KR', marketPrice: 645, costPrice: 2, priceHistory: [{ date: '2026-06-10', price: 644.63, ppt: 500.99, source: 'PPT' }] }), // counted at cost, an estimate
     ],
     slabs: [
-      slab(pricedAgo(70, 500, { id: 'sl-in' })),
-      slab(pricedAgo(10, 500, { id: 'sl-out' })),
+      slab(gradedAgo(70, 500, { id: 'sl-in' })),
+      slab(gradedAgo(10, 500, { id: 'sl-out' })),
       slab({ id: 'sl-estimate', marketPrice: '', costPrice: 300, priceHistory: [] }),
-      slab(pricedAgo(90, 600, { id: 'sl-sold', status: 'Sold' })),
+      slab(gradedAgo(90, 600, { id: 'sl-sold', status: 'Sold' })),
     ],
   };
 }
@@ -325,7 +327,7 @@ test('stale prices: the two rows count by that rule, say 1 and N, and hide at 0'
   assert.match(markup, /1 single over S\$50 not priced in 60 days/);
   assert.doesNotMatch(markup, /slab over/, 'the slabs row hides at 0');
 
-  const none = await app({ singles: [single(pricedAgo(5, 90)), single({ marketPrice: 30, priceHistory: [] })], slabs: [slab(pricedAgo(5, 400))] });
+  const none = await app({ singles: [single(pricedAgo(5, 90)), single({ marketPrice: 30, priceHistory: [] })], slabs: [slab(gradedAgo(5, 400))] });
   setClock(none, NOW_ISO);
   none.ctx.renderDashboard();
   assert.doesNotMatch(text(none.document, 'dash-hero'), /not priced in 60 days/);
@@ -345,7 +347,7 @@ test('stale prices: a count that fails to read costs its rows, not the hero', as
 test('stale prices: Review opens Singles or Slabs filtered to them, with a chip, and leaving the page, Clear or re-pricing drops the filter', async () => {
   const a = await app({
     singles: [single(pricedAgo(80, 90, { id: 's-stale', name: 'Old Charizard' })), single(pricedAgo(2, 90, { id: 's-fresh', name: 'New Charizard' })), single(pricedAgo(80, 30, { id: 's-cheap', name: 'Cheap Charizard' }))],
-    slabs: [slab(pricedAgo(80, 700, { id: 'l-stale' })), slab(pricedAgo(2, 700, { id: 'l-fresh' }))],
+    slabs: [slab(gradedAgo(80, 700, { id: 'l-stale' })), slab(gradedAgo(2, 700, { id: 'l-fresh' }))],
   });
   setClock(a, NOW_ISO);
   const { ctx, document } = a;
@@ -404,7 +406,7 @@ test('clear all filters: Singles and Slabs also drop the stale-prices-only and u
       single(pricedAgo(2, 90, { id: 's-fresh', name: 'New Charizard' })),
       single(pricedAgo(2, 90, { id: 's-numbered', name: 'Pikachu 25' })),
     ],
-    slabs: [slab(pricedAgo(80, 700, { id: 'l-stale' })), slab(pricedAgo(2, 700, { id: 'l-fresh' }))],
+    slabs: [slab(gradedAgo(80, 700, { id: 'l-stale' })), slab(gradedAgo(2, 700, { id: 'l-fresh' }))],
   });
   setClock(a, NOW_ISO);
   const { ctx, document } = a;
@@ -493,7 +495,7 @@ test('clear all filters: Singles and Slabs also drop the stale-prices-only and u
 test('clear all filters: the button shows while only a chip filter is on, for each chip, and hides again once it is cleared', async () => {
   const a = await app({
     singles: [single(pricedAgo(80, 90, { id: 's-stale', name: 'Old Charizard 4' })), single(pricedAgo(2, 90, { id: 's-numbered', name: 'Pikachu 25' })), single(pricedAgo(2, 90, { id: 's-nonum', name: 'Eevee' }))],
-    slabs: [slab(pricedAgo(80, 700, { id: 'l-stale' })), slab(pricedAgo(2, 700, { id: 'l-fresh' }))],
+    slabs: [slab(gradedAgo(80, 700, { id: 'l-stale' })), slab(gradedAgo(2, 700, { id: 'l-fresh' }))],
   });
   setClock(a, NOW_ISO);
   const { ctx, document } = a;
@@ -573,7 +575,7 @@ test('clear all filters: a chip that emptied itself (the last stale card was re-
 });
 
 test('clear all filters: the chips\' own clear still draws once and clears its own filter, and render false is the only way to skip the draw', async () => {
-  const a = await app({ singles: [single(pricedAgo(80, 90, { id: 's-stale', name: 'Old Charizard' })), single(pricedAgo(2, 90, { id: 's-numbered', name: 'Pikachu 25' }))], slabs: [slab(pricedAgo(80, 700, { id: 'l-stale' }))] });
+  const a = await app({ singles: [single(pricedAgo(80, 90, { id: 's-stale', name: 'Old Charizard' })), single(pricedAgo(2, 90, { id: 's-numbered', name: 'Pikachu 25' }))], slabs: [slab(gradedAgo(80, 700, { id: 'l-stale' }))] });
   setClock(a, NOW_ISO);
   const { ctx } = a;
   const draws = { singles: 0, slabs: 0 };

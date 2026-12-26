@@ -99,9 +99,10 @@ test('stale-estimate: only non-English singles, an English single with the same 
   for (const language of ['JP', 'jp', 'CN', 'ID', 'KR', 'TH']) {
     assert.equal(ctx.kjrIsStaleEstimate(Object.assign(UMBREON(), { language })), true, language);
   }
+  // v4.16 (PKMN-87): a graded price is labelled 'PPT (PSA 10)', so a plain 'PPT' on a slab is the raw card's price (slab-raw-price.test.js)
   const slab = Object.assign(UMBREON(), { grader: 'PSA', grade: '10' });
-  assert.equal(ctx.kjrIsStaleEstimate(slab), false, 'a slab\'s PPT price is its graded eBay price');
-  assert.equal(ctx.kjrIsStaleEstimate(Object.assign(UMBREON(), { grader: '', grade: 'PSA 10' })), false, 'and so is one with the grade typed alone');
+  assert.equal(ctx.kjrIsStaleEstimate(slab), true, 'a plain PPT price on a slab is a raw card price');
+  assert.equal(ctx.kjrIsStaleEstimate(Object.assign(UMBREON(), { grader: '', grade: 'PSA 10' })), true, 'and so is one with the grade typed alone');
   assert.equal(ctx.kjrIsStaleEstimate({ marketPrice: 645, costPrice: 2, priceHistory: UMBREON().priceHistory }), false, 'a sealed row (no language) is not a non-English single');
   assert.deepEqual(plain(ctx.effectiveMarketInfo({ marketPrice: 50, costPrice: 20 })), { value: 50, isEstimate: false });
 });
@@ -300,7 +301,7 @@ test('stale-estimate: the quick-sale pre-fill, the listing editor and the AI sna
   assert.equal(document.getElementById('lst-market').value, 'S$40');
   const snap2 = ctx._buildAnalystSnapshot();
   const find = (name) => plain(snap2.singles || snap2.inventory.singles).find((s) => s.name === name);
-  assert.equal(find('Umbreon ex 93').market_sgd, 0, 'sent as unpriced');
+  assert.equal(find('Umbreon ex 93').market_sgd, null, 'sent as unpriced, null and never 0 (v4.16, PKMN-87)');
   assert.equal(find('Umbreon ex 93').cost_sgd, 2);
   assert.equal(find('Eevee 1').market_sgd, 40);
   const totals = snap2.totals || snap2.summary || {};

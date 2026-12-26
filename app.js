@@ -10783,7 +10783,7 @@ function runHealthCheck(){
   const negCost = [], absurdMkt = [];
   ['singles','slabs'].forEach(t => {
     (DB[t] || []).forEach(i => {
-      const c = parseFloat(i.costPrice), m = parseFloat(i.marketPrice);
+      const c = parseFloat(i.costPrice), m = kjrLiveMarketPrice(i); // the counted price, NaN for a stale estimate
       if (!isNaN(c) && c < 0) negCost.push({ label: describe(i, t) + ' · cost S$' + c, table: t, id: i.id });
       if (!isNaN(m) && !isNaN(c) && c > 0 && m > c * 50) absurdMkt.push({ label: describe(i, t) + ' · cost S$' + c.toFixed(0) + ' → market S$' + m.toFixed(0), table: t, id: i.id });
     });
@@ -11660,39 +11660,47 @@ function kjrOrderListingCandidates(candidates) {
   }).sort((a, b) => _kjrCompareCreationOrder(a.order, b.order)).map(entry => entry.candidate);
 }
 
-// ── Stale estimates (v3.85) ──
-// Until v3.14 a non-English single was priced by a fuzzy PokemonPriceTracker name search, and a wrong card was easy to match. On
+// ── Stale estimates (v3.85, slabs v4.16) ──
+// Two kinds of stored market price are not the price of the card on the row, so they must not count as money.
+// Singles: until v3.14 a non-English single was priced by a fuzzy PokemonPriceTracker name search, and a wrong card was easy to match. On
 // 21/10/2026 the live data held 48 available non-English singles carrying such a price, dated 28/05/2026 to 08/07/2026, one of them US$500.99
 // on a card that cost S$2. v3.14 removed the fallback, the stored price and its history entry stayed behind. The Japanese lane replaces
-// them when it finds one unique card. Until it does, and if it never does, they must not count as money.
+// them when it finds one unique card.
+// Slabs (v4.16, PKMN-87): 39 live graded slabs carried the price of the RAW card. Each counts at cost until a graded price is found.
 // This is a READ rule and nothing more. kjrIsStaleEstimate answers for a row, effectiveMarketInfo then values a stale row at its cost, and every
 // aggregate that reads a market price goes through one of the two. It never deletes or rewrites marketPrice or priceHistory, never marks a row
-// dirty and never saves, so nothing here can reach sync. The flag clears the ordinary way: a new history entry (the lane's, or a hand
+// dirty and never saves, so nothing here can reach sync. The flag clears the ordinary way: a new history entry (a lane's, or a hand
 // edit of the inline cell) makes the LATEST entry something else.
+// A slab (_kjrIsSlabRow) is a stale estimate when its latest history entry has the source 'PPT' alone or one starting 'TCGdex' (case and spaces
+// aside). No date or language condition: a graded price is always labelled with its grade, 'PPT (PSA 10)', so a plain label is raw.
 // A non-English single is a stale estimate when its latest history entry
 //   - has the source 'PPT' alone (the old fuzzy lookup, case and spaces aside: the lanes write 'PPT (Japanese)' and 'PPT (PSA 10)') and is dated on or before
 //     08/07/2026, a date that can not be read counts as old (the code writes a readable one today), or
-//   - is the legacy shape, a `ppt` key and no `unit`,
-// and the stored price is still the one that entry wrote. The edit form saves a typed price with no history entry, so a price that differs
-// from both the entry's price (SGD) and its ppt (USD) by more than S$1 is the owner's and counts. An entry carrying neither number can not
-// be compared and is taken as the writer. English singles price from TCGdex, a slab's PPT price is its graded eBay price and sealed rows
-// keep no history, none of those are this problem.
+//   - is the legacy shape, a `ppt` key and no `unit`.
+// In both cases the stored price must still be the one that entry wrote. The edit form saves a typed price with no history entry, so a price that
+// differs from both the entry's price (SGD) and its ppt (USD) by more than S$1 is the owner's and counts. An entry carrying neither number can not
+// be compared and is taken as the writer. English singles price from TCGdex and sealed rows are priced by hand, neither is this problem.
+function _kjrIsSlabRow(i) { return !!(i.grader || _kjrSlabGrade(i)); }
 function kjrIsStaleEstimate(i) {
   const UNTIL = '2026-07-08'; // inside the function, not a top-level const: this is read while the page is still loading
   if (!i || typeof i !== 'object') return false;
-  const lang = String(i.language == null ? 'EN' : i.language).trim().toUpperCase() || 'EN';
-  if (lang === 'EN') return false;
   const hist = Array.isArray(i.priceHistory) ? i.priceHistory : [];
   const last = hist.length ? hist[hist.length - 1] : null;
   if (!last || typeof last !== 'object') return false;
-  const legacy = Object.prototype.hasOwnProperty.call(last, 'ppt') && !last.unit;
-  let oldPpt = false;
-  if (!legacy && String(last.source == null ? '' : last.source).trim().toUpperCase() === 'PPT') {
-    const d = _parseHistDate(last.date);
-    oldPpt = !d || kjrLocalDay(d.getTime()) <= UNTIL;
+  const source = String(last.source == null ? '' : last.source).trim().toUpperCase();
+  if (_kjrIsSlabRow(i)) {
+    if (source !== 'PPT' && !source.startsWith('TCGDEX')) return false;
+  } else {
+    const lang = String(i.language == null ? 'EN' : i.language).trim().toUpperCase() || 'EN';
+    if (lang === 'EN') return false;
+    const legacy = Object.prototype.hasOwnProperty.call(last, 'ppt') && !last.unit;
+    let oldPpt = false;
+    if (!legacy && source === 'PPT') {
+      const d = _parseHistDate(last.date);
+      oldPpt = !d || kjrLocalDay(d.getTime()) <= UNTIL;
+    }
+    if (!legacy && !oldPpt) return false;
   }
-  if (!legacy && !oldPpt) return false;
-  if (i.grader || _kjrSlabGrade(i)) return false; // a slab, never a single
   const mp = parseFloat(i.marketPrice);
   if (!(mp > 0)) return false; // no stored price, nothing to ignore
   const wrote = [parseFloat(last.price), parseFloat(last.ppt)].filter(n => n > 0);
@@ -12735,7 +12743,8 @@ function _mktEmptyCellTitle(item) {
   // it is empty: a blank cell next to a price the edit form still shows needs a reason, so it gets one, whichever lane the card is on.
   const stale = !!item.marketPrice && kjrIsStaleEstimate(item);
   if (item.marketPrice && !stale) return ''; // has a price, no explanation needed
-  const isSlab = !!item.grader || !!_kjrSlabGrade(item); // "PSA 10" typed into the grade field alone is a slab too
+  const isSlab = _kjrIsSlabRow(item); // "PSA 10" typed into the grade field alone is a slab too
+  if (stale && isSlab) return 'The stored price is a raw card price that is not counted'; // v4.16, any language
   const lang = (item.language||'EN').toString().trim().toUpperCase();
   const isEnglish = lang === 'EN' || lang === '';
   if (!isSlab && kjrIsCustomCard(item)) return 'Custom card, price by hand (no auto-match)'; // the owner's own reason wins
@@ -15060,7 +15069,7 @@ function renderSlabs() {
     if (fDate   && !kjrMatchDateFilter(fDate, i.dateListed)) return false;
     if (fLang   && !(i.language||'').toLowerCase().includes(fLang)) return false;
     if (fCost   && !kjrMatchNumFilter(fCost, i.costPrice))   return false;
-    if (fMkt    && !kjrMatchNumFilter(fMkt,  i.marketPrice)) return false;
+    if (fMkt    && !kjrMatchNumFilter(fMkt,  kjrIsStaleEstimate(i) ? '' : i.marketPrice)) return false; // a stale estimate reads as unpriced, as its cell does
     if (fList   && !kjrMatchNumFilter(fList, i.listPrice))   return false;
     return true;
   };
@@ -15128,7 +15137,7 @@ function renderSlabs() {
     const certHtml = tagUrl
       ? '<a href="' + esc(tagUrl) + '" target="_blank" class="cert-no" style="text-decoration:none;color:var(--text2);font-size:12px;display:inline-flex;align-items:center;gap:2px">' + certText + ' <span style="color:var(--text3);font-size:10px">↗</span></a>'
       : '<span class="cert-no" style="color:var(--text2);font-size:12px">' + certText + '</span>';
-    const alertIcon = i.priceAlert && parseFloat(i.marketPrice) >= parseFloat(i.priceAlert)
+    const alertIcon = i.priceAlert && kjrLiveMarketPrice(i) >= parseFloat(i.priceAlert) // a stale estimate never trips an alert
       ? '<span title="🔔 Price alert: target S$' + i.priceAlert + ' reached!" style="color:#f59e0b;cursor:default">🔔</span>' : '';
     const urlIcon = i.ebayUrl || i.carousellUrl
       ? '<span title="Listed on ' + (i.ebayUrl ? 'eBay ' : '') + (i.carousellUrl ? 'Carousell' : '') + '">🔗</span>' : '';
@@ -15138,8 +15147,9 @@ function renderSlabs() {
     // see effectiveMarketInfo). Mirrors the singles marketPrice cell so the
     // two tables agree on unpriced-row treatment (F2).
     const mktInfo = effectiveMarketInfo(i);
+    const staleWhat = _kjrIsSlabRow(i) ? 'a raw card price' : 'an old PokemonPriceTracker match'; // a row with no grader follows the singles rule
     const mktCellTitle = (mktInfo.isEstimate && mktInfo.value > 0)
-      ? (mktInfo.stale ? 'Estimated from cost price, the stored price is an old PokemonPriceTracker match that is not counted' : 'Estimated from cost price, no market price set')
+      ? (mktInfo.stale ? 'Estimated from cost price, the stored price is ' + staleWhat + ' that is not counted' : 'Estimated from cost price, no market price set')
       : _mktEmptyCellTitle(i);
     const mpDisplay = mktInfo.value > 0
       ? ((mktInfo.isEstimate ? '~$' : '$') + Math.round(mktInfo.value))
@@ -15879,7 +15889,7 @@ function showMarketValueBreakdown() {
     }
   });
   (DB.slabs||[]).filter(i => (i.status||'Available') === 'Available').forEach(i => {
-    const explicit = parseFloat(i.marketPrice);
+    const explicit = kjrLiveMarketPrice(i); // a stale estimate is valued at cost below, as the headline values it
     let unit = 0, source = '-';
     if (!isNaN(explicit) && explicit > 0)   { unit = explicit; source = 'marketPrice (manual or API)'; }
     if (unit > 0) {
@@ -15891,7 +15901,8 @@ function showMarketValueBreakdown() {
       const costUnit = parseFloat(i.costPrice) || 0;
       if (costUnit > 0) contribs.push({
         table: 'slabs', name: i.name, meta: [i.grader, i.grade, i.certNo ? '#'+i.certNo : ''].filter(Boolean).join(' '),
-        unit: costUnit, qty: 1, contrib: costUnit, source: 'cost basis (unpriced)'
+        unit: costUnit, qty: 1, contrib: costUnit,
+        source: !kjrIsStaleEstimate(i) ? 'cost basis (unpriced)' : (_kjrIsSlabRow(i) ? 'cost basis (raw card price not counted)' : 'cost basis (old price not counted)')
       });
     }
   });
@@ -17091,15 +17102,19 @@ function _buildAnalystSnapshot(){
       roi_on_cost_pct: priced ? inventoryRoi(r.totalPrice, info.value) : null };
   };
 
-  // a stale estimate (kjrIsStaleEstimate) is sent as unpriced, the way the totals count it
-  const liveMarket = i => (kjrIsStaleEstimate(i) ? '' : i.marketPrice);
+  // Singles and slabs with no counted market price (unpriced, or a stale estimate, kjrIsStaleEstimate) send null for all three figures, never
+  // 0, which the model read as a total loss (v4.16, PKMN-87). The totals below still count these rows at cost.
+  const heldMoney = i => {
+    const market = kjrLiveMarketPrice(i), priced = market > 0;
+    return { market_sgd: priced ? round(market) : null,
+      unrealised_pnl_sgd: priced ? round(market - num(i.costPrice)) : null,
+      roi_on_cost_pct: priced ? inventoryRoi(i.costPrice, market) : null };
+  };
   const singles = bySgdValue(singlesAll).slice(0, TOP.singles).map(i => ({
     name: trim(i.name, 60), set: i.set, language: i.language, type: i.type,
     qty: parseInt(i.qty)||1, condition: i.condition,
     cost_sgd:        round(i.costPrice),
-    market_sgd:      round(liveMarket(i)),
-    unrealised_pnl_sgd: round(num(liveMarket(i)) - num(i.costPrice)),
-    roi_on_cost_pct: inventoryRoi(i.costPrice, liveMarket(i))
+    ...heldMoney(i)
   }));
   // Slabs: include EVERY available slab; sort by ROI descending so the AI
   // sees high-ROI items first in the payload.
@@ -17107,9 +17122,7 @@ function _buildAnalystSnapshot(){
     name: trim(i.name, 60), grader: i.grader, grade: i.grade,
     cert: i.certNo,
     cost_sgd:        round(i.costPrice),
-    market_sgd:      round(i.marketPrice),
-    unrealised_pnl_sgd: round(num(i.marketPrice) - num(i.costPrice)),
-    roi_on_cost_pct: inventoryRoi(i.costPrice, i.marketPrice)
+    ...heldMoney(i)
   })).sort((a,b) => (b.roi_on_cost_pct ?? -Infinity) - (a.roi_on_cost_pct ?? -Infinity));
   // Sales: include ALL, sorted by profit DESC so the top of the array is
   // the top-profit row. Stripped of free-form `margin`; replaced with
@@ -17134,7 +17147,7 @@ function _buildAnalystSnapshot(){
   ];
   // Totals computed from the FULL dataset, not the top-N slice.
   // sumMarket keeps the cost fallback for singles/slabs (their own market
-  // fields are separately zero-guarded elsewhere) but sealed totals below
+  // fields are null when unpriced, see heldMoney) but sealed totals below
   // are summed over priced rows only - see sumSealedMarket.
   // Singles and slabs carry a unit cost, a sealed row's totalPrice is already the whole row.
   const sumCost   = arr => arr.reduce((s,i) => s + (num(i.costPrice) * (parseInt(i.qty)||1)), 0);
@@ -17201,7 +17214,7 @@ function _buildAnalystSnapshot(){
         gross_margin_pct:  'Profit / Revenue x 100. The fraction of the sale price that is profit. Sales only.',
         dealer_pending_settlement_count: 'Dealer sales whose server settlement is Unknown. Their revenue and profit fields stay null and are excluded from realised totals.',
         unrealised_pnl_sgd:'Market value minus cost on a still-held item.',
-        market_sgd_null:   'null on a sealed row (ETB/Booster Box/Booster Pack) means no market price has been entered yet - treat as unpriced, never assume it equals cost.',
+        market_sgd_null:   'null on any held row (single, slab or sealed) means there is no counted market price - treat as unpriced, never as a loss and never as equal to cost. Its ROI and unrealised P&L are unknown too.',
         sealed_row_money:  'On a sealed row, cost_sgd and market_sgd cover the whole row (all qty units). market_unit_sgd is the market price of one unit, do not compare it with cost_sgd.',
         sealed_priced_count: 'How many of sealed_count sealed items have a market price set. Compare against sealed_count before stating a total sealed market value.'
       }
@@ -17250,12 +17263,12 @@ async function sendAiAnalyst() {
     '  • gross_margin_pct = Profit ÷ Revenue × 100 (use this when the user asks for "margin %" on a sale)',
     '  • unrealised_pnl_sgd = Market − Cost for held inventory',
     '  • On sealed items (ETB/Booster Box/Booster Pack), cost_sgd and market_sgd cover the whole row (qty units), market_unit_sgd is one unit.',
-    '  • On sealed items, market_sgd:null means unpriced - never assume it equals cost_sgd, say it is unpriced instead.',
+    '  • market_sgd:null on a held item (single, slab or sealed) means no counted market price - say it is unpriced, never as a loss and never as equal to cost_sgd.',
     '',
     'RANKING RULES:',
     '  • "Most profitable sale" → sort by profit_sgd DESC.',
     '  • "Highest margin" → sort by gross_margin_pct DESC (NOT roi_on_cost_pct).',
-    '  • "Highest ROI" or "best ROI investment" → sort by roi_on_cost_pct DESC. Search ALL slabs in the array (the array is already pre-sorted by ROI DESC), and ALL sales.',
+    '  • "Highest ROI" or "best ROI investment" → sort by roi_on_cost_pct DESC, leaving out rows where it is null. Search ALL slabs in the array (the array is already pre-sorted by ROI DESC, nulls last), and ALL sales.',
     '  • Do not arithmetic-derive margin from cost/profit - use the pre-computed gross_margin_pct.',
     '  • When asked for "top N", list exactly N rows from the appropriate pre-sorted source.',
     '',

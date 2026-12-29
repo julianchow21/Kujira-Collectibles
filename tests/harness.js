@@ -538,7 +538,7 @@ async function loadApp(opts) {
     clearInterval: timers.clearIntervalShim,
     queueMicrotask: (fn) => queueMicrotask(fn), // real, per spec
     fetch: (url, fetchOpts) => fetchMock.handle(url, fetchOpts),
-    URL, URLSearchParams, Blob, crypto, AbortSignal, performance, structuredClone, // real Node built-ins, safe to share (stateless/side-effect-contained)
+    URL, URLSearchParams, TextEncoder, TextDecoder, Blob, crypto, AbortSignal, performance, structuredClone, // real Node built-ins, safe to share (stateless/side-effect-contained)
     caches: { open: async () => ({ match: async () => undefined, put: async () => {} }) },
     Chart: class ChartStub {
       constructor(ctx, config) { this.ctx = ctx; this.config = config; ChartStub.instances.push(this); }

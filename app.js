@@ -237,6 +237,53 @@ const kjrModalCtrl = (() => {
 const STORAGE_KEY = 'pokeinventory_v3';
 const LS_VERSION_KEY = 'pokeinventory_version'; // monotonic write counter
 
+// =========== STORED TEXT (PKMN-111) ===========
+// Safari gives the whole site 5 MB and counts bytes: 1 for a character, but 2 for every character of a text that holds a single one above U+00FF.
+// Six dashes made the collection cost 2.5 MB instead of 1.3. So sizeable JSON is stored with those characters written as \uXXXX, which parses to
+// the same values. Text written before v4.19 is wide, so compare a stored text with _sameStoredText, never with ===, unless both were read back.
+const WIDE_TEXT = /[\u0100-\uffff]/;
+function _narrowText(text) {
+  if (typeof text !== 'string' || !WIDE_TEXT.test(text)) return text;
+  const escaped = text.replace(/[\u0100-\uffff]/g, char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'));
+  // Safari goes on counting 2 for a text cut from a wide one, whatever is left in it. Decoding makes a new text, which costs 1.
+  return typeof TextDecoder === 'function' && typeof TextEncoder === 'function' ? new TextDecoder().decode(new TextEncoder().encode(escaped)) : escaped;
+}
+function _storageJson(value) { return _narrowText(JSON.stringify(value)); }
+function _sameStoredText(left, right) {
+  return left === right || (typeof left === 'string' && typeof right === 'string' && _narrowText(left) === _narrowText(right));
+}
+function _storedBytes(text) { return WIDE_TEXT.test(text) ? text.length * 2 : text.length; }
+
+// The entries this app keeps as sizeable JSON. Other apps share the same storage, so nothing else is ever rewritten. A cancellation record stays as
+// it is, open tabs know it by its exact text.
+const OWN_JSON_KEYS = ['pokeinventory_v3', 'pokeinv_dirty_v1', 'pokeinv_versions', 'pokeinv_changelog', '_kjrPendingTrashWrites', '_kjrLocalTrash',
+  '_kjrServerTombstonesV1', '_kjrMutationGroupsV2', '_kjrDeleteStateV2', '_kjrPendingCloudDeletes', '_kjrConfirmedCloudDeletes', 'kjr_card_images', 'kjr_slab_card_ids'];
+const OWN_JSON_PREFIXES = ['pokeinv_dirty_v2:', 'pokeinv_conflict_recovery_v1:', 'pokeinv_version_upload:', '_kjrMutationGroupV2:'];
+let _wideTextLeft = false; // a wide entry could not be rewritten for want of room, so it is tried again after the next room is made
+function _narrowStoredEntries() {
+  let waiting = [];
+  try {
+    for (let index = 0; index < localStorage.length; index++) {
+      const key = localStorage.key(index);
+      if (typeof key !== 'string' || !(OWN_JSON_KEYS.includes(key) || OWN_JSON_PREFIXES.some(prefix => key.startsWith(prefix)))) continue;
+      const raw = localStorage.getItem(key);
+      const saves = typeof raw === 'string' && WIDE_TEXT.test(raw) ? _storedBytes(raw) - _narrowText(raw).length : 0;
+      if (saves > 0) waiting.push({ key, saves });
+    }
+  } catch (_) { return; }
+  // The one that saves most goes first: when that does not fit, no other would.
+  waiting = waiting.sort((left, right) => right.saves - left.saves).filter(({ key }) => {
+    try {
+      const raw = localStorage.getItem(key), next = _narrowText(raw);
+      if (JSON.stringify(JSON.parse(next)) !== JSON.stringify(JSON.parse(raw)) || localStorage.getItem(key) !== raw) return false;
+      try { localStorage.setItem(key, next); } catch (_) { return true; }
+    } catch (_) { /* It does not parse, so it is left exactly as it is. */ }
+    return false;
+  });
+  _wideTextLeft = waiting.length > 0;
+}
+_narrowStoredEntries(); // before anything else writes
+
 // =========== SUPABASE CONFIG ===========
 // Two paths, chosen by USE_WORKER_DB:
 //   false (default) - talk to Supabase directly with the anon key (legacy).
@@ -1484,6 +1531,22 @@ function _syncDiagRecordFailure(operation, detail) {
   _syncDiagRenderIndicator();
 }
 
+// A stored failure is over once the cloud has been read after it, a dirty flush has then finished, and nothing at all is waiting.
+let _syncDiagFailuresAtPull = null; // the failures there were when the last successful pull was sent
+function _syncDiagNothingWaits() {
+  const pending = _syncDiagPendingSnapshot(), markers = _listDirtyV2MarkerKeys(), list = _syncDiagReadStorage(DIRTY_LS_KEY);
+  return !pending.total && !pending.unknown.length && !_dirtyOwed && !!markers && !markers.length && list.ok &&
+    !DIRTY_TABLE_KEYS.some(key => ((list.value || {})[key] || []).length);
+}
+function _syncDiagDropOldFailures() {
+  const stale = Object.keys(_syncDiagnostics.failures).filter(key => _syncDiagFailuresAtPull && _syncDiagFailuresAtPull[key] === _syncDiagnostics.failures[key]);
+  if (!stale.length || !_syncDiagNothingWaits()) return;
+  stale.forEach(key => { delete _syncDiagnostics.failures[key]; });
+  if (stale.includes('write')) _syncDiagnostics.retryReview = null;
+  _syncDiagPersist();
+  _syncDiagRenderIndicator();
+}
+
 function _syncDiagReadStorage(key) {
   try {
     const raw = localStorage.getItem(key);
@@ -2401,6 +2464,62 @@ function _syncDiagQueueReviewMarkup(review) {
     '</div>' + moreButton + '</details>';
 }
 
+// What the browser holds for this site, in bytes as Safari counts them. It only reads, and gives sizes and counts, never a value or a key.
+function _storageUseKind(key) {
+  const starts = (...prefixes) => prefixes.some(prefix => key.startsWith(prefix));
+  if (key === STORAGE_KEY) return 'Collection';
+  if (key === DIRTY_LS_KEY || key === PENDING_MUTATION_GROUPS_KEY || starts(DIRTY_V2_PREFIX, PENDING_MUTATION_GROUP_KEY_PREFIX)) return 'Queued row copies';
+  if (starts(CL_RECOVERY_PREFIX)) return 'Conflict copies';
+  if (key === VER_KEY || starts(VER_DATA_PREFIX)) return 'Snapshots';
+  if (starts(VER_PENDING_PREFIX)) return 'Waiting uploads';
+  if (key === 'kjr_card_images' || key === 'kjr_slab_card_ids') return 'Card pictures';
+  if ([CL_KEY, LOCAL_TRASH_KEY, PENDING_TRASH_KEY, SERVER_TOMBSTONES_KEY, DELETE_STATE_V2_KEY, PENDING_DEL_KEY, CONFIRMED_DEL_KEY].includes(key) ||
+      starts(MUTATION_CANCEL_PREFIX)) return 'Changelog and Trash';
+  return 'Other';
+}
+function _storageUse() {
+  const add = (kinds, key, raw) => {
+    const label = _storageUseKind(key), kind = kinds.get(label) || { label, bytes: 0, count: 0 };
+    kind.bytes += _storedBytes(key) + _storedBytes(raw);
+    if (['Queued row copies', 'Conflict copies', 'Waiting uploads'].includes(label) ? key.includes(':') : key.startsWith(VER_DATA_PREFIX)) kind.count++; // a key each
+    kinds.set(label, kind);
+  };
+  const sorted = kinds => [...kinds.values()].sort((left, right) => right.bytes - left.bytes);
+  const total = kinds => kinds.reduce((sum, kind) => sum + kind.bytes, 0);
+  let here = null, vault = null;
+  try {
+    const kinds = new Map();
+    for (let index = 0; index < localStorage.length; index++) {
+      const key = localStorage.key(index), raw = key === null ? null : localStorage.getItem(key);
+      if (typeof raw === 'string') add(kinds, key, raw);
+    }
+    here = { kinds: sorted(kinds), bytes: total([...kinds.values()]) };
+  } catch (_) { /* Storage is blocked. */ }
+  if (_vaultReadable) {
+    const kinds = new Map();
+    _vaultMirror.forEach((raw, key) => add(kinds, key, raw));
+    vault = { kinds: sorted(kinds), bytes: total([...kinds.values()]) };
+  }
+  return { here, vault };
+}
+function _storageSizeText(bytes) {
+  return bytes < 0.1 * 1024 * 1024 ? Math.ceil(bytes / 1024) + ' KB' : (bytes / 1024 / 1024).toFixed(1) + ' MB';
+}
+function _storageUseMarkup() {
+  const { here, vault } = _storageUse();
+  const row = (label, value) => '<div class="sync-diag-row"><span class="sync-diag-row-label">' + _syncDiagEscape(label) +
+    '</span><span class="sync-diag-row-value">' + _syncDiagEscape(value) + '</span></div>';
+  const amount = kind => _storageSizeText(kind.bytes) + (kind.count ? ' (' + kind.count + ')' : '');
+  const named = ({ label, count }) => (count === 1 ? label.replace(/copies$/, 'copy').replace(/s$/, '') : label).toLowerCase();
+  const larger = !vault ? (_vaultAvailable() && _vaultReadable === null ? 'Not read yet' : 'Unavailable')
+    : vault.kinds.length ? _storageSizeText(vault.bytes) + ': ' + vault.kinds.map(kind => kind.count + ' ' + named(kind)).join(', ') : 'Empty';
+  return '<div class="sync-diag-section"><div class="sync-diag-label">Storage in this browser</div><div class="sync-diag-list">' +
+    (here ? row('Total used', _storageSizeText(here.bytes) + ' of 5 MB') +
+      here.kinds.map(kind => row(kind.label, amount(kind))).join('') : row('Total used', 'Could not read')) +
+    row('Larger store', larger) + '</div><p class="sync-diag-muted">Counted as Safari counts it.' +
+    (vault ? ' Conflict copies and unsent snapshots move to the larger store.' : '') + '</p></div>';
+}
+
 function _syncDiagRenderBody() {
   const body = document.getElementById('sync-diagnostics-body');
   if (!body) return;
@@ -2432,6 +2551,7 @@ function _syncDiagRenderBody() {
     '<div class="sync-diag-section"><div class="sync-diag-label">Pending work here</div><div class="sync-diag-list">' + (pendingRows || '<div class="sync-diag-muted">No queued changes or recovery actions.</div>') + unknownRows + '</div></div>' +
     queueReview +
     '<div class="sync-diag-section"><div class="sync-diag-label">Last confirmed activity</div><div class="sync-diag-list"><div class="sync-diag-row"><span class="sync-diag-row-label">Last checked cloud</span><span class="sync-diag-row-value">' + _syncDiagEscape(_syncDiagFormatTime(_syncDiagnostics.successes.read)) + '</span></div><div class="sync-diag-row"><span class="sync-diag-row-label">Last saved to cloud</span><span class="sync-diag-row-value">' + _syncDiagEscape(_syncDiagFormatTime(_syncDiagnostics.successes.write)) + '</span></div></div></div>' +
+    _storageUseMarkup() +
     '<div class="sync-diag-section"><div class="sync-diag-label">This copy</div><div class="sync-diag-row"><span class="sync-diag-row-label">Local reference</span><span class="sync-diag-row-value">' + _syncDiagEscape(_syncDiagnostics.installationRef) + '</span></div><p class="sync-diag-muted">Browsers and Dock apps with separate storage have different references. Check each copy for unsent changes. This reference is never sent to the cloud.</p>' + statusNotice + '</div>' + technical;
   const status = document.getElementById('sync-diagnostics-status');
   if (status) status.textContent = problem.title;
@@ -2518,6 +2638,7 @@ async function retrySyncDiagnostics() {
     catch (error) { _syncDiagRecordFailure('delete', error); }
     const afterDeletes = _syncDiagPendingSnapshot().totals.delete;
     if (beforeDeletes > 0 && afterDeletes === 0) _syncDiagRecordSuccess('delete');
+    if (pullMerged && flushResult && flushResult.confirmed) _syncDiagDropOldFailures(); // a delete may have been the last thing waiting
     const pendingAfterRetry = _syncDiagPendingSnapshot();
     const writeFailureAfter = _syncDiagnostics.failures.write || null;
     const nonWriteFailures = Object.keys(_syncDiagnostics.failures || {}).filter(operation => operation !== 'write');
@@ -2936,9 +3057,9 @@ function _deleteStateAllowsCloudWrites() {
 }
 
 function _mirrorDeleteStateBestEffort(state) {
-  try { localStorage.setItem(PENDING_DEL_KEY, JSON.stringify(state.pending)); }
+  try { localStorage.setItem(PENDING_DEL_KEY, _storageJson(state.pending)); }
   catch(e) { console.warn('[delete-state] pending legacy mirror failed:', e); }
-  try { localStorage.setItem(CONFIRMED_DEL_KEY, JSON.stringify(state.confirmed)); }
+  try { localStorage.setItem(CONFIRMED_DEL_KEY, _storageJson(state.confirmed)); }
   catch(e) { console.warn('[delete-state] confirmed legacy mirror failed:', e); }
 }
 
@@ -2950,7 +3071,7 @@ function _commitDeleteStateV2(state, mirrorLegacy) {
     pending: state.pending,
     confirmed: state.confirmed,
   };
-  const raw = JSON.stringify(record);
+  const raw = _storageJson(record);
   try {
     _keepItem(DELETE_STATE_V2_KEY, raw);
     if (localStorage.getItem(DELETE_STATE_V2_KEY) !== raw) throw new Error('delete-state v2 write did not verify');
@@ -3175,7 +3296,7 @@ function _confirmDeleteLocally(table, id, ts, restoreToken, rowVersion) {
     if (raw) {
       const cache = JSON.parse(raw);
       if (Array.isArray(cache[key])) cache[key] = cache[key].filter(row => row.id !== id);
-      _keepItem(STORAGE_KEY, JSON.stringify(cache));
+      _keepItem(STORAGE_KEY, _storageJson(cache));
     }
     return true;
   } catch(e) {
@@ -3222,7 +3343,7 @@ function _settleAlreadyTombstonedDelete(table, id, restoreToken, rowVersion) {
     }
     const cache = JSON.parse(cacheBefore);
     if (Array.isArray(cache[key])) cache[key] = cache[key].filter(row => row.id !== id);
-    cacheAfter = JSON.stringify(cache);
+    cacheAfter = _storageJson(cache);
     _keepItem(STORAGE_KEY, cacheAfter);
     if (localStorage.getItem(STORAGE_KEY) !== cacheAfter) throw new Error('cache_write_not_confirmed');
   } catch(e) {
@@ -3499,7 +3620,7 @@ function _queuePendingTrashBatch(entries) {
     const byId = new Map(list.map(entry => [entry.id, entry]));
     for (const entry of entries) byId.set(entry.id, entry);
     const next = [...byId.values()];
-    _keepItem(PENDING_TRASH_KEY, JSON.stringify(next));
+    _keepItem(PENDING_TRASH_KEY, _storageJson(next));
     const saved = JSON.parse(localStorage.getItem(PENDING_TRASH_KEY) || '[]');
     return Array.isArray(saved) && entries.every(entry => saved.some(candidate =>
       candidate && candidate.id === entry.id && JSON.stringify(candidate) === JSON.stringify(entry)));
@@ -3528,7 +3649,7 @@ function _pendingTrashForSource(table, id) {
 function _removePendingTrashEntry(id) {
   try {
     const remaining = _readPendingTrashEntries().filter(entry => entry && entry.id !== id);
-    const raw = JSON.stringify(remaining);
+    const raw = _storageJson(remaining);
     _keepItem(PENDING_TRASH_KEY, raw);
     if (localStorage.getItem(PENDING_TRASH_KEY) !== raw) throw new Error('pending_trash_remove_not_confirmed');
     return true;
@@ -3761,7 +3882,7 @@ function _readCachedServerTombstones() {
 function _persistServerTombstones(rows) {
   const next = Array.isArray(rows) ? rows : [];
   try {
-    const raw = JSON.stringify(next);
+    const raw = _storageJson(next);
     _keepItem(SERVER_TOMBSTONES_KEY, raw);
     if (localStorage.getItem(SERVER_TOMBSTONES_KEY) !== raw) throw new Error('tombstone_cache_write_not_confirmed');
     _tombstoneRecoveryStorageBlocked = false;
@@ -3860,6 +3981,7 @@ async function _pullSyncStateAttempt() {
     const pendingTrashBefore = localStorage.getItem(PENDING_TRASH_KEY);
     const tombstoneStorageBefore = localStorage.getItem(SERVER_TOMBSTONES_KEY);
     const requestStartedAt = Date.now();
+    const failuresBefore = { ..._syncDiagnostics.failures };
     const r = await fetch(SYNC_PULL_URL, {
       method: 'POST', headers: { ...SB_HDR }, body: JSON.stringify({ client_protocol: SYNC_PROTOCOL }),
       signal: AbortSignal.timeout(20000)
@@ -3930,6 +4052,7 @@ async function _pullSyncStateAttempt() {
     _serverTombstones = tombstones;
     _syncPullLoaded = true;
     _syncPullStartedAt = requestStartedAt;
+    _syncDiagFailuresAtPull = failuresBefore;
     _syncDiagRecordSuccess('read');
     _persistServerTombstones(tombstones);
     return { tables, tombstones };
@@ -4034,11 +4157,11 @@ function _keepItem(key, raw) {
 }
 
 // The proof that local storage saves again: the inventory cache or a conflict copy was written and read back. A cloud answer is none.
-function _localWriteProven() { if (_syncDiagnostics.failures.local) _syncDiagRecordSuccess('local'); }
+function _localWriteProven() { if (_syncDiagnostics.failures.local && !_dirtyOwed) _syncDiagRecordSuccess('local'); }
 
 // The whole inventory, written and read back. Throws when it did not arrive.
 function _writeInventoryCache() {
-  const raw = JSON.stringify({
+  const raw = _storageJson({
     singles: DB.singles, slabs: DB.slabs, sales: DB.sales, etbs: DB.etbs,
     boosterBoxes: DB.boosterBoxes, boosterPacks: DB.boosterPacks,
     ebayPurchases: DB.ebayPurchases
@@ -4371,7 +4494,7 @@ function _prepareProvenOrphanDirtyMarker(marker, allMarkers, allMarkerKeys, tomb
   if (nextLegacy._revisions && nextLegacy._revisions[marker.table]) {
     delete nextLegacy._revisions[marker.table][marker.id];
   }
-  const nextLegacyRaw = legacyRaw === null ? null : JSON.stringify(nextLegacy);
+  const nextLegacyRaw = legacyRaw === null ? null : _storageJson(nextLegacy);
   return {
     marker,
     markers: sameRowMarkers,
@@ -4479,9 +4602,9 @@ function _commitProvenOrphanDirtyMarkerCleanup(prepared) {
         [PENDING_DEL_KEY, localStorage.getItem(PENDING_DEL_KEY)],
         [CONFIRMED_DEL_KEY, localStorage.getItem(CONFIRMED_DEL_KEY)],
       ]);
-      if (!committed || writes.deleteStateAfter.get(DELETE_STATE_V2_KEY) !== JSON.stringify(committed) ||
-          writes.deleteStateAfter.get(PENDING_DEL_KEY) !== JSON.stringify(prepared.nextDeleteState.pending) ||
-          writes.deleteStateAfter.get(CONFIRMED_DEL_KEY) !== JSON.stringify(prepared.nextDeleteState.confirmed)) {
+      if (!committed || writes.deleteStateAfter.get(DELETE_STATE_V2_KEY) !== _storageJson(committed) ||
+          writes.deleteStateAfter.get(PENDING_DEL_KEY) !== _storageJson(prepared.nextDeleteState.pending) ||
+          writes.deleteStateAfter.get(CONFIRMED_DEL_KEY) !== _storageJson(prepared.nextDeleteState.confirmed)) {
         throw new Error('restored_delete_state_write_failed');
       }
     }
@@ -4525,7 +4648,7 @@ function _writeDirtyV2Marker(table, id, token, rowJson) {
       sequence: _dirtyMarkerSequence({ owner: _dirtyTabId, token }),
     };
     if (typeof rowJson === 'string') marker.rowJson = rowJson;
-    _keepItem(key, JSON.stringify(marker));
+    _keepItem(key, _storageJson(marker));
     return localStorage.getItem(key) !== null;
   } catch(e) {
     console.error('[dirty] unique marker write failed, mutation remains dirty in memory:', e);
@@ -4602,7 +4725,7 @@ function _materialiseDirtyV2Snapshot(marker) {
     // durable bytes with this tab's shared-cache copy.
     if (typeof latest.rowJson === 'string') return latest.rowJson;
     const updated = { ...latest, rowJson };
-    const nextRaw = JSON.stringify(updated);
+    const nextRaw = _storageJson(updated);
     _keepItem(marker.key, nextRaw);
     const saved = JSON.parse(localStorage.getItem(marker.key) || 'null');
     if (!saved || saved.table !== marker.table || saved.id !== marker.id || saved.token !== marker.token ||
@@ -4613,6 +4736,64 @@ function _materialiseDirtyV2Snapshot(marker) {
     warnOnce('dirty-v2-snapshot-upgrade-failed', 'An older sync marker could not be upgraded. Avoid closing the tab until sync is checked.');
     return null;
   }
+}
+
+// Newest first. The first one wins, the others are older edits of the same row.
+function _sortDirtyCandidates(candidates) {
+  return candidates.sort((a, b) => {
+    const timeDiff = (Number(b.marker.createdAt) || 0) - (Number(a.marker.createdAt) || 0);
+    if (timeDiff) return timeDiff;
+    if (a.marker.owner && a.marker.owner === b.marker.owner) {
+      const aSequence = _dirtyMarkerSequence(a.marker);
+      const bSequence = _dirtyMarkerSequence(b.marker);
+      if (aSequence !== null && bSequence !== null && aSequence !== bSequence) return bSequence - aSequence;
+    }
+    const aToken = String(a.marker.token), bToken = String(b.marker.token);
+    return aToken === bToken ? 0 : (aToken < bToken ? 1 : -1);
+  });
+}
+
+const DIRTY_JOURNAL_MIDDLE = ' and preserved older snapshots: ';
+function _dirtyJournalText(winner, losers) {
+  return 'dirty journal kept token ' + winner.marker.token + DIRTY_JOURNAL_MIDDLE +
+    JSON.stringify(losers.map(candidate => ({ token: candidate.marker.token, rowJson: candidate.marker.rowJson })));
+}
+// The older edits that have their recovery copy, here or in the vault: table and token to the exact row text.
+function _dirtyJournalCopies() {
+  const copies = new Map();
+  for (const entry of _clRecoveryEntries()) {
+    const at = entry.extra.startsWith('dirty journal kept token ') ? entry.extra.indexOf(DIRTY_JOURNAL_MIDDLE) : -1;
+    if (at < 0) continue;
+    try {
+      for (const item of JSON.parse(entry.extra.slice(at + DIRTY_JOURNAL_MIDDLE.length))) copies.set(entry.table + '\n' + item.token, item.rowJson);
+    } catch (_) { /* Not readable as a copy, so it counts as none. */ }
+  }
+  return copies;
+}
+function _hasDirtyJournalCopy(copies, marker) { return copies.get(marker.table + '\n' + marker.token) === marker.rowJson; }
+
+// Start-up: when rows wait under several differing markers, the recovery copies of the older edits go straight into the vault, which has room when
+// localStorage has none. _recoverDirtyV2Snapshots finds them there and drops those markers. One that does not arrive is copied the old way.
+async function _archiveOlderDirtyEdits() {
+  const groups = new Map();
+  for (const marker of _readDirtyV2Markers()) {
+    if (!_dirtyMarkerHasValidSnapshot(marker)) continue;
+    const key = marker.table + '\n' + marker.id;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push({ marker });
+  }
+  const copies = _dirtyJournalCopies();
+  const entries = [];
+  for (const candidates of groups.values()) {
+    const [winner, ...others] = _sortDirtyCandidates(candidates);
+    const losers = others.filter(({ marker }) => marker.rowJson !== winner.marker.rowJson && !_hasDirtyJournalCopy(copies, marker));
+    if (!losers.length) continue;
+    const row = JSON.parse(winner.marker.rowJson);
+    const entry = { id: genId('cl'), ts: Date.now(), action: 'conflict', table: winner.marker.table,
+      detail: row.name || row.product || winner.marker.id, extra: _dirtyJournalText(winner, losers) };
+    entries.push([CL_RECOVERY_PREFIX + entry.id, _storageJson(entry)]);
+  }
+  if (entries.length) await _vaultWithin(_vaultRun(() => _vaultAdd(entries)));
 }
 
 // editedAfter: the dirty revision this page was at when start-up began to wait (initDB). A row edited here since then keeps that edit.
@@ -4648,51 +4829,38 @@ function _recoverDirtyV2Snapshots(editedAfter = Infinity) {
 
   const discarded = {};
   const recovered = [];
+  const copies = _dirtyJournalCopies();
   for (const candidates of groups.values()) {
-    candidates.sort((a, b) => {
-      const timeDiff = (Number(b.marker.createdAt) || 0) - (Number(a.marker.createdAt) || 0);
-      if (timeDiff) return timeDiff;
-      if (a.marker.owner && a.marker.owner === b.marker.owner) {
-        const aSequence = _dirtyMarkerSequence(a.marker);
-        const bSequence = _dirtyMarkerSequence(b.marker);
-        if (aSequence !== null && bSequence !== null && aSequence !== bSequence) return bSequence - aSequence;
-      }
-      const aToken = String(a.marker.token), bToken = String(b.marker.token);
-      return aToken === bToken ? 0 : (aToken < bToken ? 1 : -1);
-    });
-    const winner = candidates[0];
+    const winner = _sortDirtyCandidates(candidates)[0];
     const differentLosers = candidates.filter(candidate => candidate.marker.rowJson !== winner.marker.rowJson);
     if (differentLosers.length) {
       // Preserve every losing payload before granting permission to compact its
       // marker. A single immutable recovery entry also survives the 500-entry
       // audit limit when a large batch is recovered together.
-      const recoveryExtra = 'dirty journal kept token ' + winner.marker.token +
-        ' and preserved older snapshots: ' + JSON.stringify(differentLosers.map(candidate => ({
-          token: candidate.marker.token, rowJson: candidate.marker.rowJson,
-        })));
-      const alreadyArchived = _clRecoveryEntries().some(entry =>
-        entry.table === winner.marker.table && entry.extra === recoveryExtra);
-      const archiveDurable = alreadyArchived || clLog('conflict', winner.marker.table,
-        winner.row.name || winner.row.product || winner.marker.id, recoveryExtra);
+      const uncopied = differentLosers.filter(candidate => !_hasDirtyJournalCopy(copies, candidate.marker));
+      const copiedBefore = !uncopied.length; // and read back, in the vault or here
+      const archiveDurable = copiedBefore || clLog('conflict', winner.marker.table,
+        winner.row.name || winner.row.product || winner.marker.id, _dirtyJournalText(winner, uncopied));
       const supersedes = [...new Set([
         ...(Array.isArray(winner.marker.supersedes) ? winner.marker.supersedes : []),
         ...differentLosers.map(candidate => candidate.marker.token),
       ])];
-      let resolutionDurable = false;
-      try {
-        if (!archiveDurable) throw new Error('conflict_recovery_not_saved');
-        const resolvedWinner = { ...winner.marker, supersedes };
-        delete resolvedWinner.key;
-        _keepItem(winner.marker.key, JSON.stringify(resolvedWinner));
-        const saved = JSON.parse(localStorage.getItem(winner.marker.key) || 'null');
-        resolutionDurable = !!saved && saved.token === winner.marker.token &&
-          saved.rowJson === winner.marker.rowJson && Array.isArray(saved.supersedes) &&
-          supersedes.every(token => saved.supersedes.includes(token));
-        if (resolutionDurable) winner.marker.supersedes = supersedes;
-      } catch(e) {
-        console.warn('[dirty] conflicting snapshot resolution could not be saved:', e);
-      }
-      if (!resolutionDurable) {
+      const nameOlderOnWinner = () => {
+        try {
+          const resolvedWinner = { ...winner.marker, supersedes };
+          delete resolvedWinner.key;
+          _keepItem(winner.marker.key, _storageJson(resolvedWinner));
+          const saved = JSON.parse(localStorage.getItem(winner.marker.key) || 'null');
+          if (!saved || saved.token !== winner.marker.token || saved.rowJson !== winner.marker.rowJson || !Array.isArray(saved.supersedes) ||
+              !supersedes.every(token => saved.supersedes.includes(token))) return false;
+          winner.marker.supersedes = supersedes;
+          return true;
+        } catch (_) { return false; }
+      };
+      // The winner names the older tokens when there is room for that. With copies that were there before it is no condition: the older markers go
+      // and make the room, and the tokens leave the list below or with the upload.
+      const named = archiveDurable && nameOlderOnWinner();
+      if (!named && !copiedBefore) {
         _unresolvedDirtyWinnerTokens.add(winner.marker.token);
         warnOnce('dirty-v2-conflict-save-failed', 'Conflicting unsynced edits could not be resolved durably. Sync will keep retrying without discarding them.');
       } else {
@@ -4703,6 +4871,7 @@ function _recoverDirtyV2Snapshots(editedAfter = Infinity) {
           try { localStorage.removeItem(loser.marker.key); }
           catch(e) { console.warn('[dirty] superseded foreign marker cleanup deferred:', e); }
         }
+        if (!named) nameOlderOnWinner();
       }
     }
 
@@ -4739,7 +4908,7 @@ function _persistRecoveredDirtyRows(recovered) {
       for (const row of recoveredRows) byId.set(row.id, row);
       latest[key] = [...byId.values()];
     }
-    _keepItem(STORAGE_KEY, JSON.stringify(latest));
+    _keepItem(STORAGE_KEY, _storageJson(latest));
     bumpLocalVersion();
     return true;
   } catch(e) {
@@ -4795,7 +4964,43 @@ function _loadDirtyFromLS() { return _loadDirtyStateFromLS().dirty; }
 // arrays keep older app versions and existing saved state readable. Tokens let
 // a completed upload remove only the exact mutations it snapped before await;
 // a newer edit in this tab or another tab remains dirty.
-function _persistDirty(flushed) {
+//
+// flushed: table to id to the tokens an upload settled. Uploads the list on disk could not be told about are remembered and told next time.
+// Returns whether the list is on disk.
+let _dirtyOwed = null; // { flushed, raw: the list on disk when that failed, failure: the notice about it }
+function _withOwedUploads(flushed) {
+  if (!_dirtyOwed) return flushed;
+  const all = {};
+  for (const part of [_dirtyOwed.flushed, flushed || {}]) for (const [table, rows] of Object.entries(part)) {
+    if (!all[table]) all[table] = new Map();
+    for (const [id, tokens] of rows) all[table].set(id, new Set([...(all[table].get(id) || []), ...tokens]));
+  }
+  return all;
+}
+
+// Full, or as short as it can be: a row with a marker is found by its marker, so only the others need listing, by id alone. With none of those the
+// list goes, which works in any storage.
+function _writeDirtyList(list, markers) {
+  try { _keepItem(DIRTY_LS_KEY, _storageJson(list)); return true; } catch (_) { /* The short one next. */ }
+  const marked = new Set(markers.map(marker => marker.table + '\n' + marker.id));
+  const short = {};
+  for (const key of DIRTY_TABLE_KEYS) {
+    const ids = list[key].filter(id => !marked.has(key + '\n' + id));
+    if (ids.length) short[key] = ids;
+  }
+  try {
+    if (Object.keys(short).length) _keepItem(DIRTY_LS_KEY, _storageJson(short));
+    else localStorage.removeItem(DIRTY_LS_KEY);
+    return true;
+  } catch (error) {
+    console.error('[dirty] the list of unsent rows could not be written:', error);
+    return false;
+  }
+}
+
+function _persistDirty(completedNow) {
+  const flushed = _withOwedUploads(completedNow);
+  let raw = null;
   try {
     const clearedV2 = _clearDirtyV2Tokens(flushed);
     const markersBeforeWrite = _readDirtyV2Markers();
@@ -4825,7 +5030,7 @@ function _persistDirty(flushed) {
       }
     }
     const v2Markers = _readDirtyV2Markers();
-    const raw = localStorage.getItem(DIRTY_LS_KEY);
+    raw = localStorage.getItem(DIRTY_LS_KEY);
     let prev = {};
     try { prev = raw ? JSON.parse(raw) : {}; } catch(_) { prev = {}; }
     const prevRevisions = prev && typeof prev._revisions === 'object' ? prev._revisions : {};
@@ -4860,6 +5065,9 @@ function _persistDirty(flushed) {
       }
 
       const completed = flushed && flushed[key];
+      // An id listed without a token is done once its row was uploaded, unless another tab has written the list since that upload.
+      const listedAsDone = id => (completedNow && completedNow[key] && completedNow[key].has(id)) ||
+        (completed && completed.has(id) && _dirtyOwed && _dirtyOwed.raw === raw);
       if (completed) {
         for (const [id, uploadedTokens] of completed) {
           const current = _dirtyRevisions[key].get(id);
@@ -4877,7 +5085,7 @@ function _persistDirty(flushed) {
       const outById = {};
       for (const id of ids) {
         const tokens = tokensById.get(id) || new Set();
-        const isUnflushedLegacy = storedIds.has(id) && tokens.size === 0 && !(completed && completed.has(id));
+        const isUnflushedLegacy = storedIds.has(id) && tokens.size === 0 && !listedAsDone(id);
         if (tokens.size || isUnflushedLegacy || _dirty[key].has(id)) {
           outIds.push(id);
           if (tokens.size) outById[id] = [...tokens];
@@ -4886,7 +5094,11 @@ function _persistDirty(flushed) {
       merged[key] = outIds;
       merged._revisions[key] = outById;
     }
-    _keepItem(DIRTY_LS_KEY, JSON.stringify(merged));
+    if (!_writeDirtyList(merged, v2Markers)) throw new Error('dirty_list_not_saved');
+    const told = _dirtyOwed;
+    _dirtyOwed = null;
+    if (told && told.failure && _syncDiagnostics.failures.local === told.failure) _syncDiagRecordSuccess('local');
+    return true;
   } catch(e) {
     // Data integrity: this is the cross-session record of which rows still
     // need a cloud sync. In-memory _dirty is fine for THIS tab, but if this
@@ -4895,6 +5107,10 @@ function _persistDirty(flushed) {
     // copy on next load's merge. Real risk, not cosmetic.
     console.error('[dirty] _persistDirty write failed, unsynced edits may not survive a reload:', e);
     warnOnce('persist-dirty-failed', 'Could not save sync state. Avoid closing the tab until sync finishes.');
+    if (flushed && Object.values(flushed).some(rows => rows.size)) {
+      _dirtyOwed = { failure: null, ..._dirtyOwed, flushed, raw: _dirtyOwed ? _dirtyOwed.raw : raw };
+    }
+    return false;
   }
 }
 function _snapshotDirtyTokens(table, id, rowJson) {
@@ -4932,6 +5148,36 @@ function _discardDirtyForDelete(table, id, knownTokens) {
 const _initialDirtyState = _loadDirtyStateFromLS();
 const _dirty = _initialDirtyState.dirty;
 const _dirtyRevisions = _initialDirtyState.revisions;
+// Tokens the list already held when this page opened, with no marker of their own: a full storage refused the marker, or an older page lost it.
+// Nobody comes back for one, so its row would be queued again at every start, however often it is uploaded.
+const _strandedDirtyTokens = (() => {
+  const stranded = new Map();
+  try {
+    const revisions = JSON.parse(localStorage.getItem(DIRTY_LS_KEY) || '{}')._revisions;
+    for (const key of DIRTY_TABLE_KEYS) for (const [id, tokens] of Object.entries(revisions[key] || {})) {
+      const alone = tokens.filter(token => typeof token === 'string' && localStorage.getItem(_dirtyV2Key(token)) === null);
+      if (alone.length) stranded.set(key + '\n' + id, alone);
+    }
+  } catch (_) { /* No list, or one from before tokens. */ }
+  return stranded;
+})();
+// Such a token holds no bytes, the only ones it can stand for are those of the row in the stored inventory. So the upload of a row settles its
+// stranded tokens when that stored row is the same. A tab still open keeps its edit in memory and lists it again itself.
+function _strandedTokensOf(table, row, storedRows) {
+  const tokens = _strandedDirtyTokens.get(table + '\n' + row.id);
+  if (!tokens || !storedRows) return [];
+  const stored = storedRows.get(table + '\n' + row.id);
+  if (stored && !_mutationDataEqual(_stripInternalData(stored), _stripInternalData(row))) return [];
+  return tokens.filter(token => localStorage.getItem(_dirtyV2Key(token)) === null);
+}
+function _storedRowsOfStrandedTokens() {
+  if (!_strandedDirtyTokens.size) return null;
+  try {
+    const cache = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}'), rows = new Map();
+    for (const key of DIRTY_TABLE_KEYS) for (const row of cache[key] || []) if (row && _strandedDirtyTokens.has(key + '\n' + row.id)) rows.set(key + '\n' + row.id, row);
+    return rows;
+  } catch (_) { return null; }
+}
 function markDirty(table, id, rowSnapshot) {
   if (!_dirty[table]) return;
   _dirty[table].add(id);
@@ -5034,7 +5280,7 @@ function _writeMutationGroups(groups) {
   // so concurrent tabs never replace each other's queued transactions.
   if (!Array.isArray(groups)) return false;
   try {
-    const raw = JSON.stringify(groups);
+    const raw = _storageJson(groups);
     localStorage.setItem(PENDING_MUTATION_GROUPS_KEY, raw);
     return localStorage.getItem(PENDING_MUTATION_GROUPS_KEY) === raw;
   } catch (_) { return false; }
@@ -5150,7 +5396,7 @@ function _queueMutationGroup(operations, options) {
   if (snapshots.length) group.restore_snapshots = snapshots;
   if (!_mutationReplayPlan(group)) return null;
   const storageKey = PENDING_MUTATION_GROUP_KEY_PREFIX + group.mutation_id;
-  const raw = JSON.stringify(group);
+  const raw = _storageJson(group);
   try {
     if (localStorage.getItem(storageKey) !== null) return null;
     _keepItem(storageKey, raw);
@@ -5315,7 +5561,7 @@ function _writeCancelledRestoreDirtyState(cleanup) {
     next[key] = [...ids];
     next._revisions[key] = revisions;
   }
-  const raw = JSON.stringify(next);
+  const raw = _storageJson(next);
   try {
     for (const entry of cleanup.entries) {
       for (const marker of entry.markers) {
@@ -5732,7 +5978,7 @@ function _cancelMutationGroup(group, conflicts) {
       }
     }
     // tokens: the dirty tokens of the new rows, so a marker written for one of them later is known to be a new decision.
-    record = JSON.stringify({ ts: Date.now(), groups, answered: [...answers.keys()], gone: [...gone],
+    record = _storageJson({ ts: Date.now(), groups, answered: [...answers.keys()], gone: [...gone],
       tokens: removed.flatMap(entry => [...cleared[entry.key].get(entry.id)]) });
     _keepItem(recordKey, record);
     need(localStorage.getItem(recordKey) === record, 'cancel_record_not_saved');
@@ -5760,7 +6006,7 @@ function _cancelMutationGroup(group, conflicts) {
             cleared[entry.key].get(entry.id).has(marker.token)) continue;
         const row = _dirtyMarkerRow(marker);
         if (!row) continue;
-        const raw = JSON.stringify({ ...marker, rowJson: JSON.stringify(_mutationRollbackRow(entry.key, row, entry.steps)) });
+        const raw = _storageJson({ ...marker, rowJson: JSON.stringify(_mutationRollbackRow(entry.key, row, entry.steps)) });
         _keepItem(key, raw);
         need(localStorage.getItem(key) === raw, 'dirty_marker_not_saved');
       }
@@ -6025,7 +6271,7 @@ async function _flushMutationGroupsBody(notes) {
 function saveData(options) {
   // 1. Write to localStorage immediately - this is the source of truth
   const cachePayload = options && options.cachePayload;
-  const payload = JSON.stringify(cachePayload || {
+  const payload = _storageJson(cachePayload || {
     singles: DB.singles, slabs: DB.slabs, sales: DB.sales, etbs: DB.etbs,
     boosterBoxes: DB.boosterBoxes, boosterPacks: DB.boosterPacks, ebayPurchases: DB.ebayPurchases
   });
@@ -6040,7 +6286,7 @@ function saveData(options) {
     // but a page refresh before that completes would lose the change.
     if (typeof toast === 'function') toast('⚠ Local storage full - data will only be saved to cloud. Avoid refreshing until the sync indicator turns green.', 6000, true);
   }
-  if (saved) _syncDiagRecordSuccess('local');
+  if (saved) { if (!_dirtyOwed) _syncDiagRecordSuccess('local'); }
   else _syncDiagRecordFailure('local', 'Local storage could not save the latest changes');
 
   // 2. Debounce cloud write by 1s
@@ -6070,7 +6316,7 @@ function _persistServerStamps(stamps, label) {
       }
     }
     if (changed) {
-      const nextRaw = JSON.stringify(latest);
+      const nextRaw = _storageJson(latest);
       _keepItem(STORAGE_KEY, nextRaw);
       if (localStorage.getItem(STORAGE_KEY) !== nextRaw) throw new Error('cache_write_not_confirmed');
       _localWriteProven();
@@ -6291,7 +6537,7 @@ function _flushDirtyToSupabase() {
 // both need the room.
 async function _readyToSync() {
   if (_startupRecovery) await _startupRecovery.catch(() => undefined);
-  if (_vaultAvailable() && _vaultMovableKeys().length) await _vaultMakeRoom();
+  if (_vaultAvailable() && _vaultHasWork()) await _vaultMakeRoom();
 }
 
 async function _flushDirtyToSupabaseBody() {
@@ -6321,6 +6567,7 @@ async function _flushDirtyToSupabaseBody() {
   const toSync = [];
   const flushed = {};
   const skipped = { missing: new Set(), blocked: new Set() };
+  const storedRows = _storedRowsOfStrandedTokens();
   for (const tbl of tables) {
     const key = _dbKey(tbl);
     const dirtyIds = new Set(_dirty[key]);
@@ -6332,13 +6579,16 @@ async function _flushDirtyToSupabaseBody() {
       .map(row => {
         const snapshot = JSON.parse(JSON.stringify(row));
         const json = JSON.stringify(snapshot);
-        return { id: row.id, snapshot, json, tokens: _snapshotDirtyTokens(key, row.id, json) };
+        const tokens = _snapshotDirtyTokens(key, row.id, json);
+        _strandedTokensOf(key, snapshot, storedRows).forEach(token => tokens.add(token));
+        return { id: row.id, snapshot, json, tokens };
       });
     if (records.length) toSync.push({ tbl, key, records });
   }
   const skippedCounts = () => ({ missing: skipped.missing.size, blocked: skipped.blocked.size });
   if (!toSync.length) {
     const observed = skippedCounts();
+    _syncDiagDropOldFailures();
     return { status: 'idle', confirmed: true, skipped: observed };
   }
   setSyncStatus('saving');
@@ -6442,19 +6692,33 @@ async function _flushDirtyToSupabaseBody() {
   _toastSyncConflicts(conflictLabels);
   // Persist the stamped timestamps directly - NOT via the debounced saveData(),
   // which would re-arm _saveTimer and re-enter _flushDirtyToSupabase.
-  const stampsSaved = _persistServerStamps(stamps, 'dirty flush');
-  _persistDirty(stampsSaved ? flushed : undefined);
+  let stampsSaved = _persistServerStamps(stamps, 'dirty flush');
+  if (!stampsSaved) {
+    await _readyToSync(); // the conflict copies made above can move
+    stampsSaved = _persistServerStamps(stamps, 'dirty flush');
+  }
+  // Rows that went up must leave the list on disk, or the next start sends them all again.
+  if (!_persistDirty(stampsSaved ? flushed : undefined)) {
+    await _readyToSync();
+    _persistDirty();
+  }
   if (!stampsSaved) anyError = true;
   // A smaller write that fitted afterwards is no proof for a row still waiting for room.
   if (unsettled && !_syncDiagnostics.failures.local) {
     _syncDiagnostics.failures.local = unsettled;
     _syncDiagPersist();
   }
+  if (!stampsSaved && !_syncDiagnostics.failures.local) _syncDiagRecordFailure('local', 'Browser storage is full, so uploaded rows cannot be ticked off here');
+  if (_dirtyOwed) {
+    _syncDiagRecordFailure('local', 'Browser storage is full, so rows that are uploaded are still listed here and go up again after a reload');
+    _dirtyOwed.failure = _syncDiagnostics.failures.local;
+  }
   if (mutationQueueBlocked) {
     console.warn('[sync] Pending mutation queue changed; ordinary writes are paused');
     setSyncStatus('error', 'Pending sync transaction needs repair', 'mutation');
     return { status: 'blocked', confirmed: false, skipped: skippedCounts() };
   }
+  _syncDiagDropOldFailures(); // whatever went wrong here has left something waiting, or is a newer failure
   if (!anyError) {
     const pendingAfter = _syncDiagPendingSnapshot();
     const observed = skippedCounts();
@@ -6632,7 +6896,7 @@ function _loadLocalTrash() {
 
 function _saveLocalTrash() {
   try {
-    const payload = JSON.stringify(DB.trash);
+    const payload = _storageJson(DB.trash);
     _keepItem(LOCAL_TRASH_KEY, payload);
     return localStorage.getItem(LOCAL_TRASH_KEY) === payload;
   } catch(e) {
@@ -6988,7 +7252,7 @@ function _applyTombstonesBeforeMerge(tableKey, localRows, dirtySet) {
     if (!raw) throw new Error('cache_missing');
     const cache = JSON.parse(raw);
     cache[tableKey] = (cache[tableKey] || []).filter(row => !removable.has(row.id));
-    const nextRaw = JSON.stringify(cache);
+    const nextRaw = _storageJson(cache);
     _keepItem(STORAGE_KEY, nextRaw);
     if (localStorage.getItem(STORAGE_KEY) !== nextRaw) throw new Error('cache_write_not_confirmed');
   } catch (e) {
@@ -7053,7 +7317,10 @@ let _startupRecovery = null; // _recoverAtStart while it runs. A dirty flush wai
 async function _recoverAtStart() {
   // The vault goes first: everything from here on may need the room it makes.
   const revisionAtWait = _dirtyRevisionCounter;
-  if (_vaultAvailable()) await _vaultMakeRoom();
+  if (_vaultAvailable()) {
+    await _vaultMakeRoom();
+    await _archiveOlderDirtyEdits();
+  }
   // When v2 is absent, _readDeleteState uses both legacy arrays for initDB's
   // first filter. Migrate them under the shared lock now, before any cloud
   // merge or retry.
@@ -7310,7 +7577,7 @@ async function initDB() {
     const dirtyCount = _dirty.singles.size + _dirty.slabs.size + _dirty.sales.size +
                        (_dirty.etbs?.size||0) + (_dirty.boosterBoxes?.size||0) +
                        (_dirty.boosterPacks?.size||0) + (_dirty.ebayPurchases?.size||0);
-    if (dirtyCount > 0) {
+    if (dirtyCount > 0 || Object.keys(_syncDiagnostics.failures).length) { // with nothing to send, the flush only drops a notice that is over
       setTimeout(() => _flushDirtyToSupabase(), 2000);
     }
 
@@ -10076,6 +10343,7 @@ const VAULT_BATCH_ROWS = 50;
 const VAULT_BATCH_CHARS = 500000;
 let _vaultMirror = new Map(); // key to text, as last read from the vault
 let _vaultChain = Promise.resolve(); // this tab's vault work, one task at a time
+let _vaultReadable = null; // whether the last read of it worked, null before the first
 let _vaultReading = null; // a refresh that has not started yet, shared by everyone who asks before it does
 const _vaultOwed = new Map(); // settled entries still to be deleted from the vault: key to its exact text, or null for any text
 
@@ -10137,10 +10405,10 @@ async function _vaultPayOwed() {
   await _vaultTx('readwrite', store => owed.forEach((raw, key) => {
     if (raw === null) { store.delete(key); return; }
     const found = store.get(key);
-    found.onsuccess = () => { if (found.result === raw) store.delete(key); };
+    found.onsuccess = () => { if (_sameStoredText(found.result, raw)) store.delete(key); };
   }));
   owed.forEach((raw, key) => {
-    if (raw === null || _vaultMirror.get(key) === raw) _vaultMirror.delete(key);
+    if (raw === null || _sameStoredText(_vaultMirror.get(key), raw)) _vaultMirror.delete(key);
     if (_vaultOwed.get(key) === raw) _vaultOwed.delete(key);
   });
 }
@@ -10151,19 +10419,22 @@ function _vaultForget(entries) {
   if (!entries.length || !_vaultAvailable()) return;
   for (const [key, raw] of entries) {
     _vaultOwed.set(key, raw);
-    if (raw === null || _vaultMirror.get(key) === raw) _vaultMirror.delete(key);
+    if (raw === null || _sameStoredText(_vaultMirror.get(key), raw)) _vaultMirror.delete(key);
   }
   _vaultRun(_vaultPayOwed);
 }
 
 // Reads the vault into the mirror. Returns whether the mirror changed.
 async function _vaultLoad() {
-  await _vaultPayOwed();
   const stored = new Map();
-  await _vaultTx('readonly', store => {
-    const keys = store.getAllKeys(), values = store.getAll();
-    values.onsuccess = () => keys.result.forEach((key, index) => stored.set(key, values.result[index]));
-  });
+  try {
+    await _vaultPayOwed();
+    await _vaultTx('readonly', store => {
+      const keys = store.getAllKeys(), values = store.getAll();
+      values.onsuccess = () => keys.result.forEach((key, index) => stored.set(key, values.result[index]));
+    });
+    _vaultReadable = true;
+  } catch (error) { _vaultReadable = false; throw error; }
   for (const [key, raw] of stored) if (typeof raw !== 'string') stored.delete(key);
   const changed = stored.size !== _vaultMirror.size || [...stored].some(([key, raw]) => _vaultMirror.get(key) !== raw);
   _vaultMirror = stored;
@@ -10189,11 +10460,10 @@ function _vaultMovableKeys() {
 }
 
 // The largest entries first, they give the most room back.
-function _vaultBatches() {
+function _vaultBatches(entries) {
   const batches = [];
   let room = 0;
-  for (const [key, raw] of _vaultMovableKeys().map(key => [key, _vaultLocalRaw(key)]).filter(([, raw]) => typeof raw === 'string')
-    .sort((left, right) => right[1].length - left[1].length)) {
+  for (const [key, raw] of entries.sort((left, right) => right[1].length - left[1].length)) {
     const batch = batches[batches.length - 1];
     if (batch && batch.length < VAULT_BATCH_ROWS && raw.length <= room) { batch.push([key, raw]); room -= raw.length; }
     else { batches.push([[key, raw]]); room = VAULT_BATCH_CHARS - raw.length; }
@@ -10237,18 +10507,85 @@ async function _vaultMove(batch, exclusive) {
   await _vaultPayOwed();
 }
 
+// Entries that were never in localStorage. One is in the mirror, and so counts as saved, only once it has been read back the same.
+async function _vaultAdd(entries) {
+  for (const batch of _vaultBatches(entries)) {
+    await _vaultTx('readwrite', store => batch.forEach(([key, raw]) => store.put(raw, key)));
+    const stored = new Map();
+    await _vaultTx('readonly', store => batch.forEach(([key]) => {
+      const found = store.get(key);
+      found.onsuccess = () => stored.set(key, found.result);
+    }));
+    for (const [key, raw] of batch) {
+      if (stored.get(key) === raw) _vaultMirror.set(key, raw);
+      else if (stored.get(key) !== undefined) _vaultOwed.set(key, stored.get(key));
+    }
+  }
+}
+
+// Snapshots the cloud has not confirmed keep their full copy inside the version list, over a megabyte each, with nothing to push it out. It goes to
+// the vault under this key and the list keeps the rest, marked _inVault. The copy leaves the list only when the one read back is the same.
+const VER_DATA_PREFIX = 'pokeinv_version_data:';
+function _versionDataText(version) { return _storageJson({ id: version.id, name: version.name, ts: version.ts, data: version.data }); }
+function _vaultMovableVersions() {
+  return _readVersionCache().filter(version => typeof version.data === 'string' && !_versionCloudConfirmed(version));
+}
+async function _vaultMoveVersions() {
+  const copied = new Map();
+  for (const version of _vaultMovableVersions()) {
+    const key = VER_DATA_PREFIX + version.id, raw = _versionDataText(version);
+    let copy;
+    try {
+      await _vaultTx('readwrite', store => { store.put(raw, key); });
+      await _vaultTx('readonly', store => {
+        const found = store.get(key);
+        found.onsuccess = () => { copy = found.result; };
+      });
+    } catch (error) {
+      if (error && error.vaultSlow) throw error;
+      console.warn('[vault] a snapshot stays in localStorage:', error);
+      continue;
+    }
+    if (copy === raw) copied.set(version.id, raw);
+    else if (copy !== undefined) _vaultOwed.set(key, copy);
+  }
+  if (copied.size) {
+    let list = null;
+    try { list = JSON.parse(localStorage.getItem(VER_KEY)); } catch (_) { /* Not readable, so nothing is known to be deleted. */ }
+    if (!Array.isArray(list)) return;
+    // Another tab deleted it meanwhile, and could not know about this copy.
+    copied.forEach((raw, id) => { if (!list.some(version => version && version.id === id)) _vaultOwed.set(VER_DATA_PREFIX + id, raw); });
+    // One write for all of them: a storage that is over its limit takes only one that brings it under.
+    const moved = [];
+    const next = _readVersionCache().map(version => {
+      if (typeof version.data !== 'string' || _versionCloudConfirmed(version) || copied.get(version.id) !== _versionDataText(version)) return version;
+      moved.push(version.id);
+      const { data, ...meta } = version;
+      return { ...meta, _inVault: true };
+    });
+    moved.forEach(id => _vaultMirror.set(VER_DATA_PREFIX + id, copied.get(id)));
+    if (moved.length) localStorage.setItem(VER_KEY, _storageJson(next));
+  }
+  await _vaultPayOwed();
+}
+// The list has the snapshot no more, or the cloud has it.
+function _forgetVersionData(ids) { _vaultForget(ids.map(id => [VER_DATA_PREFIX + id, null])); }
+
+function _vaultHasWork() { return _vaultMovableKeys().length > 0 || _vaultMovableVersions().length > 0; }
+
 function _vaultSweep() {
   return _vaultRun(async () => {
     await _vaultLoad();
-    if (!_vaultMovableKeys().length) return;
+    if (!_vaultHasWork()) return;
     const moveAll = async exclusive => {
-      for (const batch of _vaultBatches()) {
+      for (const batch of _vaultBatches(_vaultMovableKeys().map(key => [key, _vaultLocalRaw(key)]).filter(([, raw]) => typeof raw === 'string'))) {
         try { await _vaultMove(batch, exclusive); }
         catch (error) {
           if (error && error.vaultSlow) throw error;
           console.warn('[vault] these recovery copies stay in localStorage:', error);
         }
       }
+      await _vaultMoveVersions();
     };
     const locks = typeof navigator !== 'undefined' && navigator.locks;
     if (!locks || typeof locks.request !== 'function') return moveAll(false);
@@ -10257,12 +10594,18 @@ function _vaultSweep() {
   });
 }
 
-// For a caller that needs the room: waits for the sweep, but never for long.
-function _vaultMakeRoom() {
+// Waits for vault work, but never for long.
+function _vaultWithin(work) {
   return new Promise(resolve => {
     const timer = setTimeout(resolve, VAULT_WAIT_MS);
-    _vaultSweep().then(() => { clearTimeout(timer); resolve(); });
+    work.then(() => { clearTimeout(timer); resolve(); });
   });
+}
+// For a caller that needs the room. What did not fit before may fit now.
+async function _vaultMakeRoom() {
+  await _vaultWithin(_vaultSweep());
+  _versionsEvictedRaw = null;
+  if (_wideTextLeft) _narrowStoredEntries();
 }
 
 // What the synchronous code reads: localStorage, then the mirror. A key in both is one entry and localStorage wins.
@@ -10282,7 +10625,7 @@ function _storedEntries(prefix) {
 }
 // Only for a settled entry, with the text the caller checked.
 function _removeStoredItem(key, raw) {
-  if (localStorage.getItem(key) === raw) localStorage.removeItem(key);
+  if (_sameStoredText(localStorage.getItem(key), raw)) localStorage.removeItem(key);
   _vaultForget([[key, raw]]);
 }
 
@@ -10321,7 +10664,7 @@ function clLog(action, table, detail, extra) {
   if (action === 'conflict') {
     try {
       const key = CL_RECOVERY_PREFIX + entry.id;
-      const raw = JSON.stringify(entry);
+      const raw = _storageJson(entry);
       if (_storedItem(key) !== null) throw new Error('recovery_key_collision');
       if (_clRecoveryKeys) _clRecoveryKeys.push(key);
       _keepItem(key, raw);
@@ -10339,7 +10682,7 @@ function clLog(action, table, detail, extra) {
   // The shared audit list is only a mirror for conflicts. Another tab can
   // replace it, while each immutable recovery key retains the actual payload.
   try {
-    const raw = JSON.stringify(log);
+    const raw = _storageJson(log);
     localStorage.setItem(CL_KEY, raw);
     return recoveryDurable || localStorage.getItem(CL_KEY) === raw;
   } catch(e) {
@@ -10823,9 +11166,13 @@ function loadVersions() {
   // the heavy blob for the same immutable snapshot already present on disk.
   const memory = new Map((_versionsCache || []).map(ver => [ver.id, ver]));
   const cached = _readVersionCache().map(ver => {
-    const full = memory.get(ver.id);
-    return !ver.data && full && full.data && full.name === ver.name && full.ts === ver.ts
-      ? { ...ver, data: full.data } : ver;
+    if (ver.data) return ver;
+    const same = full => !!(full && full.data && full.name === ver.name && full.ts === ver.ts);
+    let full = memory.get(ver.id);
+    if (ver._inVault && !same(full)) {
+      try { full = JSON.parse(_vaultMirror.get(VER_DATA_PREFIX + ver.id) || 'null'); } catch (_) { full = null; }
+    }
+    return same(full) ? { ...ver, data: full.data } : ver;
   });
   const pending = _pendingVersionUploads();
   return _mergeVersionRecords(cached, (pending || []).map(entry => ({ ...entry.version, _pendingUpload: true })));
@@ -10842,7 +11189,7 @@ function _queueVersionUpload(ver) {
       expected_version: Number.isSafeInteger(ver._serverVersion) ? ver._serverVersion : 0,
       data: { name: ver.name, ts: ver.ts, data: ver.data } } };
   try {
-    const raw = JSON.stringify(entry);
+    const raw = _storageJson(entry);
     const key = VER_PENDING_PREFIX + ver.id;
     _keepItem(key, raw);
     return localStorage.getItem(key) === raw ? entry : null;
@@ -10852,7 +11199,9 @@ function _queueVersionUpload(ver) {
 function _cacheVersions(versions, acknowledgedId, removedId) {
   const pending = _pendingVersionUploads();
   if (!pending) return false;
-  const protectedLocal = _readVersionCache().filter(v => v.id !== removedId && v.data && !_versionCloudConfirmed(v));
+  const stored = _readVersionCache();
+  const protectedLocal = stored.filter(v => v.id !== removedId && (v.data || v._inVault) && !_versionCloudConfirmed(v));
+  const inVault = new Map(stored.filter(v => v._inVault).map(v => [v.id, !v.data])); // id to whether the vault has the only full copy
   versions = _mergeVersionRecords(protectedLocal, versions,
     pending.filter(entry => entry.version.id !== acknowledgedId && entry.version.id !== removedId)
       .map(entry => ({ ...entry.version, _pendingUpload: true })));
@@ -10862,13 +11211,20 @@ function _cacheVersions(versions, acknowledgedId, removedId) {
     const lite = versions.map((v, i) => {
       // Pending blobs already have their own durable key. Legacy blobs have
       // no such protection, so retain them until a cloud copy is verified.
-      if ((!pendingIds.has(v.id) && !_versionCloudConfirmed(v)) || (i < keepFull && !pendingIds.has(v.id))) return v;
-      const { data, ...meta } = v;
-      return meta;
+      const onlyInVault = inVault.get(v.id) && !_versionCloudConfirmed(v); // so it is not written back here
+      if (!onlyInVault && ((!pendingIds.has(v.id) && !_versionCloudConfirmed(v)) || (i < keepFull && !pendingIds.has(v.id)))) {
+        const { _inVault, ...full } = v;
+        return full;
+      }
+      const { data, _inVault, ...meta } = v;
+      return onlyInVault ? { ...meta, _inVault: true } : meta;
     });
-    const raw = JSON.stringify(lite);
+    const raw = _storageJson(lite);
     localStorage.setItem(VER_KEY, raw);
-    return localStorage.getItem(VER_KEY) === raw;
+    if (localStorage.getItem(VER_KEY) !== raw) return false;
+    const settled = [...inVault.keys()].filter(id => id === removedId || _versionCloudConfirmed(versions.find(v => v.id === id)));
+    if (settled.length) _forgetVersionData(settled);
+    return true;
   };
   try { return writeLite(Date.now() - Number(localStorage.getItem(VER_NO_ROOM_KEY)) < VER_NO_ROOM_MS ? 0 : VER_LS_KEEP_FULL); }
   catch (_) { try { return writeLite(0); } catch (_) { return false; } }
@@ -10883,7 +11239,7 @@ function _evictVersionBlobsFromLS() {
     if (!raw || raw === _versionsEvictedRaw) return false;
     const cached = JSON.parse(raw);
     if (!Array.isArray(cached)) throw new Error('invalid_version_cache');
-    const next = JSON.stringify(cached.map(version => {
+    const next = _storageJson(cached.map(version => {
       if (!_versionCloudConfirmed(version)) return version;
       const { data, ...meta } = version;
       return meta;
@@ -10923,13 +11279,13 @@ async function sbFetchVersions() {
 async function _sendVersionUpload(entry, ver) {
   if (isLocalhostPreview()) return false;
   const key = VER_PENDING_PREFIX + entry.version.id;
-  const originalRaw = JSON.stringify(entry);
+  const own = () => _sameStoredText(_storedItem(key), _storageJson(entry)); // still this very entry, in either form of its text
   try {
     // A replay never manufactures a new create from a stale scan. Another
     // tab may already have acknowledged or replaced this exact entry, so one
     // that is only in the vault is read from there again first.
     if (localStorage.getItem(key) === null) await _vaultRefresh();
-    if (_storedItem(key) !== originalRaw) return false;
+    if (!own()) return false;
     const outcome = await _syncMutate([entry.operation], entry.mutation_id);
     if (!outcome.ok) return false;
     const result = outcome.results.find(row => row.table === 'versions' && row.id === entry.version.id);
@@ -10938,9 +11294,9 @@ async function _sendVersionUpload(entry, ver) {
     if (ver) { ver._serverVersion = result.row_version; delete ver._pendingUpload; }
     // Persist proof before removing the outbox, and never remove a newer
     // entry created while this acknowledgement was in flight.
-    if (_storedItem(key) === originalRaw &&
-        _cacheVersions(_mergeVersionRecords(loadVersions(), [acknowledged]), acknowledged.id) &&
-        _storedItem(key) === originalRaw) _removeStoredItem(key, originalRaw);
+    if (own() && _cacheVersions(_mergeVersionRecords(loadVersions(), [acknowledged]), acknowledged.id) && own()) {
+      _removeStoredItem(key, _storedItem(key));
+    }
     return true;
   } catch (_) {
     console.warn('Could not save version to Supabase');
@@ -10964,11 +11320,11 @@ function _flushPendingVersionUploads() {
       let currentRaw;
       try { currentRaw = _storedItem(VER_PENDING_PREFIX + entry.version.id); }
       catch (_) { return false; }
-      if (currentRaw !== JSON.stringify(entry)) continue;
+      if (!_sameStoredText(currentRaw, _storageJson(entry))) continue;
       if (!await _sendVersionUpload(entry)) {
         // A peer acknowledgement between the read above and send is settled
         // work, not a reason to recreate its outbox record.
-        if (_storedItem(VER_PENDING_PREFIX + entry.version.id) !== currentRaw) continue;
+        if (!_sameStoredText(_storedItem(VER_PENDING_PREFIX + entry.version.id), currentRaw)) continue;
         return false;
       }
     }
@@ -11059,6 +11415,11 @@ function _versionRestoreMissingRowsBlocked(currentState, nextState) {
 async function restoreVersion(id) {
   let versions = loadVersions();
   let ver = versions.find(v => v.id === id);
+  if (ver && !ver.data && ver._inVault) {
+    await _vaultRefresh(); // another tab may have moved it since this one last looked
+    versions = loadVersions();
+    ver = versions.find(v => v.id === id);
+  }
   if (!ver || !ver.data) {
     versions = await sbFetchVersions();
     _cacheVersions(versions);
@@ -11137,7 +11498,7 @@ async function deleteVersion(id) {
   try {
     // Compare before clearing: never remove a replacement upload entry.
     const current = _storedItem(VER_PENDING_PREFIX + id);
-    if (current && (!entry || current !== JSON.stringify(entry))) {
+    if (current && (!entry || !_sameStoredText(current, _storageJson(entry)))) {
       toastError('Version changed while deleting. Refresh history before retrying.'); return;
     }
     if (current !== null) _removeStoredItem(VER_PENDING_PREFIX + id, current);
@@ -15389,7 +15750,7 @@ function _restoreModalSaveState(state, cachePayload) {
   // clobbering a concurrent writer that did not participate in this modal
   // critical section.
   try {
-    const attempted = JSON.stringify(cachePayload);
+    const attempted = _storageJson(cachePayload);
     if (localStorage.getItem(STORAGE_KEY) === attempted) {
       if (state.storageRaw === null) localStorage.removeItem(STORAGE_KEY);
       else _keepItem(STORAGE_KEY, state.storageRaw);

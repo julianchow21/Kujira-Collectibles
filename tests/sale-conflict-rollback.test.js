@@ -468,7 +468,7 @@ test('a storage write that fails leaves the sale, the stock and storage as they 
 
 test('a kind of write that keeps failing keeps the sale queued until storage works again', async () => {
   for (const [kind, prefix] of [['set', 'pokeinventory_v3'], ['set', MARKER_PREFIX], ['set', '_kjrMutationCancelV1:'], ['set', 'pokeinv_conflict_recovery_v1:'],
-    ['set', 'pokeinv_dirty_v1'], ['remove', MARKER_PREFIX], ['remove', GROUP_PREFIX]]) {
+    ['remove', MARKER_PREFIX], ['remove', GROUP_PREFIX]]) {
     const app = await busyCart();
     const cancel = app.sandbox._cancelMutationGroup;
     let before, result;
@@ -483,6 +483,14 @@ test('a kind of write that keeps failing keeps the sale queued until storage wor
     await flush(app);
     busyCartDone(app, prefix);
   }
+});
+
+test('a list of unsent rows that cannot be written does not hold up the cancellation, the markers carry every waiting row (v4.19)', async () => {
+  const app = await busyCart();
+  const unhook = hookWrites(app.localStorage, (type, key, value, write) => { if (type === 'set' && key === 'pokeinv_dirty_v1') throw new Error('quota'); write(); });
+  await flush(app);
+  unhook();
+  busyCartDone(app, 'no list');
 });
 
 // The app refuses a second sale on a row with a waiting one. Two tabs can still race into it.

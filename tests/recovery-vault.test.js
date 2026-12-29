@@ -3,62 +3,18 @@
 // to IndexedDB, and a refused batch sends its other rows again. The rule under test throughout: an unsettled entry is always readable somewhere.
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { loadApp, makeSeed, plain, jsonResponse, syncRequest, syncSuccessResponse } = require('./harness.js');
-const { createQuotaStorage, createFakeIndexedDB, createFakeLocks } = require('./vault-fakes.js');
+const { makeSeed, plain } = require('./harness.js');
+const { STAMP, card, cards, keysOf, fakeServer, serverCard, rowServer, browser } = require('./vault-fakes.js');
 const { setClock } = require('./clock.js');
 
 const RECOVERY = 'pokeinv_conflict_recovery_v1:';
 const UPLOAD = 'pokeinv_version_upload:';
 const MARKER = 'pokeinv_dirty_v2:';
-const STAMP = '2026-12-29T03:00:00.000Z';
 const OPEN_MS = 1500, TX_MS = 3000;
 
-const card = (id, extra) => ({ id, name: 'Card ' + id, type: 'raw', set: 'Base', language: 'EN', condition: 'Near Mint', qty: 1, costPrice: 10,
-  marketPrice: '15', status: 'Available', _serverVersion: 3, _updatedAt: '2026-12-01T00:00:00.000Z', ...extra });
-const cards = (count, prefix = 'c') => Array.from({ length: count }, (_, index) => card(prefix + index));
-const keysOf = (storage, prefix) => [...storage._store.keys()].filter(key => key.startsWith(prefix));
 const copyOf = (id, extra = 'an older edit of ' + id) => ({ id, ts: 1000, action: 'conflict', table: 'singles', detail: id, extra });
 const addCopy = (storage, id, extra) => { const raw = JSON.stringify(copyOf(id, extra)); storage.setItem(RECOVERY + id, raw); return raw; };
 
-// The Worker's rule: one stale row refuses the whole batch, and every stale row is named. stale: id to the server's copy, all at version 9.
-function fakeServer(stale = {}) {
-  const server = { requests: [], saved: new Map(), stale: new Map(Object.entries(stale)), online: true };
-  server.fetch = async (url, opts) => {
-    if (!server.online || !String(url).includes('/sync/v2/mutate')) throw new TypeError('offline');
-    const request = syncRequest(opts);
-    server.requests.push(request);
-    if (request.operations.length > 100) return jsonResponse({ ok: false, code: 'invalid_operations' }, 400);
-    const conflicts = request.operations.filter(op => server.stale.has(op.id) && op.expected_version !== 9)
-      .map(op => ({ table: op.table, id: op.id, tombstone: null, current: { id: op.id, data: server.stale.get(op.id), row_version: 9, updated_at: STAMP } }));
-    if (conflicts.length) return jsonResponse({ ok: false, code: 'version_conflict', mutation_id: request.mutation_id, conflicts }, 409);
-    request.operations.forEach(op => server.saved.set(op.id, op.data));
-    return syncSuccessResponse(opts, results => results.map(result => ({ ...result, updated_at: STAMP })));
-  };
-  return server;
-}
-const serverCard = (id, extra) => { const { id: _id, _serverVersion, _updatedAt, ...data } = card(id, extra); return data; };
-
-// One browser: the same storage, vault and locks for every tab and reload.
-function browser(options = {}) {
-  const world = { storage: createQuotaStorage(), idb: createFakeIndexedDB(), locks: createFakeLocks(), server: fakeServer(), ...options };
-  world.tab = async (seed = null) => {
-    const app = await loadApp({ seed, storage: world.storage, fetch: world.server.fetch,
-      ...(world.idb ? { indexedDB: world.idb } : {}), ...(world.locks ? { locks: world.locks } : {}) });
-    await app.settle(200);
-    app.toasts = [];
-    app.ctx.toast = message => app.toasts.push(String(message));
-    app.ctx.toastError = message => app.toasts.push(String(message));
-    app.dirty = (id, table = 'singles') => app.grab('_dirty')._dirty[table].has(id);
-    app.row = (id, table = 'singles') => app.ctx.DB[table].find(row => row.id === id);
-    app.edit = (id, change) => { Object.assign(app.row(id), change); app.ctx.markDirty('singles', id); };
-    app.copies = () => plain(app.ctx.clLoad()).filter(entry => entry.action === 'conflict').map(entry => entry.id).sort();
-    app.waiting = () => plain(app.ctx.DB.singles.filter(row => app.dirty(row.id)).map(row => row.id));
-    app.idle = () => app.settle(300);
-    app.flush = async () => { const result = await app.ctx._flushDirtyToSupabase(); await app.idle(); return result; };
-    return app;
-  };
-  return world;
-}
 const fillUp = (storage, slack = 0) => { storage.limit = storage.used() + slack; };
 const everyKey = storage => new Map(storage._store);
 
@@ -656,29 +612,6 @@ test('copies pushed out are not cached again by the next backup, here or after a
   await later.ctx._saveVersionWithName('next month');
   assert.deepEqual(full(), ['next month', 'after a reload']);
 });
-
-// A server that holds rows, for a whole start-up or Retry: { 'table/id': { data, row_version } }.
-function rowServer(rows) {
-  const server = { rows: new Map(Object.entries(rows)), online: true, uploads: 0 };
-  server.data = key => server.rows.get(key).data;
-  server.fetch = async (url, opts) => {
-    if (!server.online) throw new TypeError('offline');
-    if (String(url).includes('/sync/v2/pull')) {
-      const tables = { singles: [], slabs: [], sales: [], etbs: [], booster_boxes: [], booster_packs: [], ebay_purchases: [], trash: [] };
-      server.rows.forEach((row, key) => { const [table, id] = key.split('/'); if (tables[table]) tables[table].push(plain({ id, updated_at: STAMP, ...row })); });
-      return jsonResponse({ ok: true, client_protocol: 2, tables, tombstones: [] });
-    }
-    if (!String(url).includes('/sync/v2/mutate')) throw new TypeError('offline');
-    const request = syncRequest(opts);
-    const stale = request.operations.filter(op => (server.rows.get(op.table + '/' + op.id) || { row_version: 0 }).row_version !== op.expected_version);
-    if (stale.length) return jsonResponse({ ok: false, code: 'version_conflict', mutation_id: request.mutation_id,
-      conflicts: stale.map(op => ({ table: op.table, id: op.id, tombstone: null, current: plain({ id: op.id, updated_at: STAMP, ...server.rows.get(op.table + '/' + op.id) }) })) }, 409);
-    request.operations.forEach(op => server.rows.set(op.table + '/' + op.id, { data: plain(op.data), row_version: op.expected_version + 1 }));
-    if (request.operations.some(op => op.table === 'versions')) server.uploads++;
-    return syncSuccessResponse(opts, results => results.map(result => ({ ...result, updated_at: STAMP })));
-  };
-  return server;
-}
 
 test('Retry sync makes room before it merges the cloud copy, and a merge that still cannot be saved sends nothing', async () => {
   const local = card('c0', { notes: 'typed here' });

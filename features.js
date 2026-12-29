@@ -1808,7 +1808,7 @@ function kjrEbayInlineEdit(id, field, value){
     const durableEdit = _readDirtyV2Markers().some(marker => marker.table === 'ebayPurchases' &&
       marker.id === p.id && marker.token === token && marker.rowJson === JSON.stringify(p));
     saved = durableEdit && saveData({ cachePayload }) &&
-      localStorage.getItem(STORAGE_KEY) === JSON.stringify(cachePayload);
+      localStorage.getItem(STORAGE_KEY) === _storageJson(cachePayload);
   } catch (_) { saved = false; }
   if (!saved) {
     _restoreModalSaveState(before, cachePayload);
@@ -3670,7 +3670,7 @@ function kjrImgMapSave() {
 function kjrImgMapFlush() {
   if (_kjrImgSaveTimer) { clearTimeout(_kjrImgSaveTimer); _kjrImgSaveTimer = 0; }
   if (!_kjrImgDirty || !_kjrImgMem) return false; // nothing waiting (a map dropped by a storage event has nothing of ours in it)
-  try { localStorage.setItem(KJR_IMG_KEY, JSON.stringify(_kjrImgMem)); _kjrImgDirty = false; return true; } catch (e) { return false; }
+  try { localStorage.setItem(KJR_IMG_KEY, _storageJson(_kjrImgMem)); _kjrImgDirty = false; return true; } catch (e) { return false; }
 }
 // Another tab wrote the map while this one still held unwritten entries: keep ours on top of theirs, so neither side loses an
 // answer. A miss of ours never replaces an image of theirs. The merged map is written at the next flush.
@@ -3819,7 +3819,7 @@ function kjrSlabMapLoad() {
   return _kjrSlabMem;
 }
 function kjrSlabMapSave() {
-  try { localStorage.setItem(KJR_SLAB_LINK_KEY, JSON.stringify(_kjrSlabMem || {})); return true; } catch (e) { return false; }
+  try { localStorage.setItem(KJR_SLAB_LINK_KEY, _storageJson(_kjrSlabMem || {})); return true; } catch (e) { return false; }
 }
 // The signature is the name and language, plus the set once the row has one ("Charizard 4|en|set:Base Set"), because the set
 // now steers the resolve (resolveTcgdexId's opts.set). A slab with no set keeps the old "name|lang" form: the rule resolves it

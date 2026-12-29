@@ -218,7 +218,9 @@ test('flush-guard: another tab mutation token is not cleared by this tab finishi
     'only the uploaded tab token clears, the concurrently persisted token survives');
 });
 
-test('flush-guard: a different tab token present before snapshot is never claimed by this upload', async () => {
+// v4.19: it used to stay in the list for ever, so its row was queued again at every start. A token with no marker holds no bytes, and the row in
+// storage is the one that went up. tests/storage-room.test.js has the other half, a stored row that differs keeps the token.
+test('flush-guard: a tokens-only entry an earlier page left is settled by the upload of the row that is stored', async () => {
   const seededDirty = {
     singles: ['single_seed_1'],
     _revisions: { singles: { single_seed_1: ['other-tab:before-snapshot'] } },
@@ -230,9 +232,8 @@ test('flush-guard: a different tab token present before snapshot is never claime
   fetchMock.route('/sync/v2/mutate', (url, opts) => syncSuccessResponse(opts));
   await ctx._flushDirtyToSupabase();
   const after = JSON.parse(localStorage.getItem('pokeinv_dirty_v1'));
-  assert.ok(after.singles.includes('single_seed_1'));
-  assert.deepStrictEqual(after._revisions.singles.single_seed_1, ['other-tab:before-snapshot'],
-    'the uploader clears only its own revision, even when the foreign token existed before snapshot');
+  assert.deepStrictEqual(after.singles, []);
+  assert.deepStrictEqual(after._revisions.singles, {});
 });
 
 test('flush-guard: a foreign unique marker survives the exact legacy-v1 read/write interleaving and reload discovers it', async () => {

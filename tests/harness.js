@@ -519,6 +519,7 @@ async function loadApp(opts) {
       onLine: true, clipboard: {}, userAgent: 'test',
       ...(opts.locks ? { locks: opts.locks } : {}),
     }, // NO serviceWorker key by design
+    ...(opts.indexedDB ? { indexedDB: opts.indexedDB } : {}), // left out, the app runs as in a browser without IndexedDB (tests/vault-fakes.js has one)
     location,
     history: { state: null, length: 1, pushState() {}, replaceState() {}, back() {}, forward() {}, go() {} },
     matchMedia: (q) => ({ matches: false, media: q, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} }),

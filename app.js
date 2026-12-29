@@ -302,7 +302,7 @@ function _kjrSaveSession(value, generation) {
   const clean = _kjrSessionShape(value);
   if (!clean) return false;
   try {
-    localStorage.setItem(KJR_AUTH_KEY, JSON.stringify(clean));
+    _keepItem(KJR_AUTH_KEY, JSON.stringify(clean));
     if (Number.isSafeInteger(generation) && generation !== _kjrAuthGeneration) {
       localStorage.removeItem(KJR_AUTH_KEY);
       return false;
@@ -329,7 +329,7 @@ function _kjrWriteOwnerVerified(session, generation) {
   if (generation !== _kjrAuthGeneration || !session || !session.user_id || !session.session_id) return false;
   try {
     const raw = JSON.stringify({ user_id: session.user_id, session_id: session.session_id });
-    localStorage.setItem(KJR_OWNER_VERIFIED_KEY, raw);
+    _keepItem(KJR_OWNER_VERIFIED_KEY, raw);
     return generation === _kjrAuthGeneration && localStorage.getItem(KJR_OWNER_VERIFIED_KEY) === raw;
   } catch (_) { return false; }
 }
@@ -2499,6 +2499,7 @@ async function retrySyncDiagnostics() {
     let pullMerged = false;
     let flushResult = null;
     try {
+      await _readyToSync(); // before the pull, so nothing waits between its answer and the merge
       const pulled = await _pullSyncState({ force: true });
       pullReturned = true;
       pullMerged = _syncDiagMergePulledState(pulled);
@@ -2951,7 +2952,7 @@ function _commitDeleteStateV2(state, mirrorLegacy) {
   };
   const raw = JSON.stringify(record);
   try {
-    localStorage.setItem(DELETE_STATE_V2_KEY, raw);
+    _keepItem(DELETE_STATE_V2_KEY, raw);
     if (localStorage.getItem(DELETE_STATE_V2_KEY) !== raw) throw new Error('delete-state v2 write did not verify');
   } catch(e) {
     console.warn('[delete-state] authoritative v2 write failed:', e);
@@ -3174,7 +3175,7 @@ function _confirmDeleteLocally(table, id, ts, restoreToken, rowVersion) {
     if (raw) {
       const cache = JSON.parse(raw);
       if (Array.isArray(cache[key])) cache[key] = cache[key].filter(row => row.id !== id);
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(cache));
+      _keepItem(STORAGE_KEY, JSON.stringify(cache));
     }
     return true;
   } catch(e) {
@@ -3222,7 +3223,7 @@ function _settleAlreadyTombstonedDelete(table, id, restoreToken, rowVersion) {
     const cache = JSON.parse(cacheBefore);
     if (Array.isArray(cache[key])) cache[key] = cache[key].filter(row => row.id !== id);
     cacheAfter = JSON.stringify(cache);
-    localStorage.setItem(STORAGE_KEY, cacheAfter);
+    _keepItem(STORAGE_KEY, cacheAfter);
     if (localStorage.getItem(STORAGE_KEY) !== cacheAfter) throw new Error('cache_write_not_confirmed');
   } catch(e) {
     console.warn('[sync] already-tombstoned delete cache cleanup failed:', e);
@@ -3230,7 +3231,7 @@ function _settleAlreadyTombstonedDelete(table, id, restoreToken, rowVersion) {
   }
   if (!_commitDeleteStateV2({ pending, confirmed })) {
     try {
-      localStorage.setItem(STORAGE_KEY, cacheBefore);
+      _keepItem(STORAGE_KEY, cacheBefore);
       if (localStorage.getItem(STORAGE_KEY) !== cacheBefore) throw new Error('cache_rollback_not_confirmed');
     } catch(e) {
       console.error('[sync] already-tombstoned delete cache rollback failed:', e);
@@ -3360,7 +3361,7 @@ async function _prepareReplacementSafety(nextState, deleteTargets, options) {
           try {
             const raw = before.get(key);
             if (raw === null) localStorage.removeItem(key);
-            else localStorage.setItem(key, raw);
+            else _keepItem(key, raw);
             if (localStorage.getItem(key) !== raw) restored = false;
           } catch (_) { restored = false; }
         }
@@ -3498,7 +3499,7 @@ function _queuePendingTrashBatch(entries) {
     const byId = new Map(list.map(entry => [entry.id, entry]));
     for (const entry of entries) byId.set(entry.id, entry);
     const next = [...byId.values()];
-    localStorage.setItem(PENDING_TRASH_KEY, JSON.stringify(next));
+    _keepItem(PENDING_TRASH_KEY, JSON.stringify(next));
     const saved = JSON.parse(localStorage.getItem(PENDING_TRASH_KEY) || '[]');
     return Array.isArray(saved) && entries.every(entry => saved.some(candidate =>
       candidate && candidate.id === entry.id && JSON.stringify(candidate) === JSON.stringify(entry)));
@@ -3528,7 +3529,7 @@ function _removePendingTrashEntry(id) {
   try {
     const remaining = _readPendingTrashEntries().filter(entry => entry && entry.id !== id);
     const raw = JSON.stringify(remaining);
-    localStorage.setItem(PENDING_TRASH_KEY, raw);
+    _keepItem(PENDING_TRASH_KEY, raw);
     if (localStorage.getItem(PENDING_TRASH_KEY) !== raw) throw new Error('pending_trash_remove_not_confirmed');
     return true;
   } catch (_) {
@@ -3761,7 +3762,7 @@ function _persistServerTombstones(rows) {
   const next = Array.isArray(rows) ? rows : [];
   try {
     const raw = JSON.stringify(next);
-    localStorage.setItem(SERVER_TOMBSTONES_KEY, raw);
+    _keepItem(SERVER_TOMBSTONES_KEY, raw);
     if (localStorage.getItem(SERVER_TOMBSTONES_KEY) !== raw) throw new Error('tombstone_cache_write_not_confirmed');
     _tombstoneRecoveryStorageBlocked = false;
     return true;
@@ -4024,11 +4025,35 @@ async function sbFetchAll(table, options) {
   return _withoutPendingDeletes(table, pulled.tables[table] || []);
 }
 
+// A write that sync, recovery or a backup depends on. When it does not fit, the full copies of snapshots the cloud has confirmed go, once, and it
+// is tried again. Throws like setItem when it still does not fit.
+function _keepItem(key, raw) {
+  try { localStorage.setItem(key, raw); return; }
+  catch (error) { if (!_evictVersionBlobsFromLS()) throw error; }
+  localStorage.setItem(key, raw);
+}
+
+// The proof that local storage saves again: the inventory cache or a conflict copy was written and read back. A cloud answer is none.
+function _localWriteProven() { if (_syncDiagnostics.failures.local) _syncDiagRecordSuccess('local'); }
+
+// The whole inventory, written and read back. Throws when it did not arrive.
+function _writeInventoryCache() {
+  const raw = JSON.stringify({
+    singles: DB.singles, slabs: DB.slabs, sales: DB.sales, etbs: DB.etbs,
+    boosterBoxes: DB.boosterBoxes, boosterPacks: DB.boosterPacks,
+    ebayPurchases: DB.ebayPurchases
+  });
+  _keepItem(STORAGE_KEY, raw);
+  if (localStorage.getItem(STORAGE_KEY) !== raw) throw new Error('cache_write_not_confirmed');
+  bumpLocalVersion();
+  _localWriteProven();
+}
+
 // ── Write version counter to localStorage ────────────────────
 function bumpLocalVersion() {
   const v = (parseInt(localStorage.getItem(LS_VERSION_KEY) || '0')) + 1;
-  localStorage.setItem(LS_VERSION_KEY, String(v));
-  localStorage.setItem(LS_VERSION_KEY + '_time', new Date().toISOString());
+  _keepItem(LS_VERSION_KEY, String(v));
+  _keepItem(LS_VERSION_KEY + '_time', new Date().toISOString());
   return v;
 }
 function getLocalVersion() { return parseInt(localStorage.getItem(LS_VERSION_KEY) || '0'); }
@@ -4374,7 +4399,7 @@ function _restoreProvenOrphanDirtyStorage(prepared, writes) {
         }
         if (current !== before) {
           if (before === null) localStorage.removeItem(key);
-          else localStorage.setItem(key, before);
+          else _keepItem(key, before);
           if (localStorage.getItem(key) !== before) restored = false;
         }
       }
@@ -4387,7 +4412,7 @@ function _restoreProvenOrphanDirtyStorage(prepared, writes) {
           continue;
         }
         if (current !== markerRaw) {
-          localStorage.setItem(key, markerRaw);
+          _keepItem(key, markerRaw);
           if (localStorage.getItem(key) !== markerRaw) restored = false;
         }
       }
@@ -4402,7 +4427,7 @@ function _restoreProvenOrphanDirtyStorage(prepared, writes) {
         localStorage.removeItem(DIRTY_LS_KEY);
         if (localStorage.getItem(DIRTY_LS_KEY) !== null) restored = false;
       } else {
-        localStorage.setItem(DIRTY_LS_KEY, prepared.legacyRaw);
+        _keepItem(DIRTY_LS_KEY, prepared.legacyRaw);
         if (localStorage.getItem(DIRTY_LS_KEY) !== prepared.legacyRaw) restored = false;
       }
     }
@@ -4438,7 +4463,7 @@ function _commitProvenOrphanDirtyMarkerCleanup(prepared) {
     if (prepared.nextLegacyRaw !== prepared.legacyRaw) {
       writes.legacyWriteAttempted = true;
       if (prepared.nextLegacyRaw === null) localStorage.removeItem(DIRTY_LS_KEY);
-      else localStorage.setItem(DIRTY_LS_KEY, prepared.nextLegacyRaw);
+      else _keepItem(DIRTY_LS_KEY, prepared.nextLegacyRaw);
       if (localStorage.getItem(DIRTY_LS_KEY) !== prepared.nextLegacyRaw) throw new Error('legacy_dirty_write_failed');
     }
     for (const marker of prepared.markers) {
@@ -4500,7 +4525,7 @@ function _writeDirtyV2Marker(table, id, token, rowJson) {
       sequence: _dirtyMarkerSequence({ owner: _dirtyTabId, token }),
     };
     if (typeof rowJson === 'string') marker.rowJson = rowJson;
-    localStorage.setItem(key, JSON.stringify(marker));
+    _keepItem(key, JSON.stringify(marker));
     return localStorage.getItem(key) !== null;
   } catch(e) {
     console.error('[dirty] unique marker write failed, mutation remains dirty in memory:', e);
@@ -4578,7 +4603,7 @@ function _materialiseDirtyV2Snapshot(marker) {
     if (typeof latest.rowJson === 'string') return latest.rowJson;
     const updated = { ...latest, rowJson };
     const nextRaw = JSON.stringify(updated);
-    localStorage.setItem(marker.key, nextRaw);
+    _keepItem(marker.key, nextRaw);
     const saved = JSON.parse(localStorage.getItem(marker.key) || 'null');
     if (!saved || saved.table !== marker.table || saved.id !== marker.id || saved.token !== marker.token ||
         saved.rowJson !== rowJson) throw new Error('snapshot_materialisation_not_confirmed');
@@ -4590,7 +4615,8 @@ function _materialiseDirtyV2Snapshot(marker) {
   }
 }
 
-function _recoverDirtyV2Snapshots() {
+// editedAfter: the dirty revision this page was at when start-up began to wait (initDB). A row edited here since then keeps that edit.
+function _recoverDirtyV2Snapshots(editedAfter = Infinity) {
   const markers = _readDirtyV2Markers();
   const groups = new Map();
   for (const marker of markers) {
@@ -4657,7 +4683,7 @@ function _recoverDirtyV2Snapshots() {
         if (!archiveDurable) throw new Error('conflict_recovery_not_saved');
         const resolvedWinner = { ...winner.marker, supersedes };
         delete resolvedWinner.key;
-        localStorage.setItem(winner.marker.key, JSON.stringify(resolvedWinner));
+        _keepItem(winner.marker.key, JSON.stringify(resolvedWinner));
         const saved = JSON.parse(localStorage.getItem(winner.marker.key) || 'null');
         resolutionDurable = !!saved && saved.token === winner.marker.token &&
           saved.rowJson === winner.marker.rowJson && Array.isArray(saved.supersedes) &&
@@ -4686,6 +4712,9 @@ function _recoverDirtyV2Snapshots() {
     if (serverDeleted || _deleteBlocksRow(table, winner.row)) continue;
     const rows = DB[winner.marker.table];
     if (!Array.isArray(rows)) continue;
+    // Newer than any marker, even when storage had no room for a marker of its own.
+    const own = _dirtyRevisions[winner.marker.table].get(winner.marker.id);
+    if (own && !_syntheticDirtyRevisionTokens.has(own) && _dirtyMarkerSequence({ owner: _dirtyTabId, token: own }) > editedAfter) continue;
     const index = rows.findIndex(row => row.id === winner.row.id);
     if (index >= 0) rows[index] = winner.row;
     else rows.push(winner.row);
@@ -4710,7 +4739,7 @@ function _persistRecoveredDirtyRows(recovered) {
       for (const row of recoveredRows) byId.set(row.id, row);
       latest[key] = [...byId.values()];
     }
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(latest));
+    _keepItem(STORAGE_KEY, JSON.stringify(latest));
     bumpLocalVersion();
     return true;
   } catch(e) {
@@ -4857,7 +4886,7 @@ function _persistDirty(flushed) {
       merged[key] = outIds;
       merged._revisions[key] = outById;
     }
-    localStorage.setItem(DIRTY_LS_KEY, JSON.stringify(merged));
+    _keepItem(DIRTY_LS_KEY, JSON.stringify(merged));
   } catch(e) {
     // Data integrity: this is the cross-session record of which rows still
     // need a cloud sync. In-memory _dirty is fine for THIS tab, but if this
@@ -5124,7 +5153,7 @@ function _queueMutationGroup(operations, options) {
   const raw = JSON.stringify(group);
   try {
     if (localStorage.getItem(storageKey) !== null) return null;
-    localStorage.setItem(storageKey, raw);
+    _keepItem(storageKey, raw);
     if (localStorage.getItem(storageKey) !== raw) return null;
   } catch (_) { return null; }
   _mutationQueueEpoch++;
@@ -5211,7 +5240,7 @@ function _restoreStorageValues(snapshot) {
   for (const [key, raw] of snapshot || []) {
     try {
       if (raw === null) localStorage.removeItem(key);
-      else localStorage.setItem(key, raw);
+      else _keepItem(key, raw);
       if (localStorage.getItem(key) !== raw) restored = false;
     } catch (_) { restored = false; }
   }
@@ -5294,7 +5323,7 @@ function _writeCancelledRestoreDirtyState(cleanup) {
         if (localStorage.getItem(marker.key) !== null) throw new Error('dirty_marker_remove_failed');
       }
     }
-    localStorage.setItem(DIRTY_LS_KEY, raw);
+    _keepItem(DIRTY_LS_KEY, raw);
     return localStorage.getItem(DIRTY_LS_KEY) === raw;
   } catch(e) {
     console.warn('[sync] abandoned restore dirty cleanup failed:', e);
@@ -5597,6 +5626,7 @@ function _restoreMutationCancelState(state, recoveryKeys) {
   if (!_restoreStorageValues(new Map([...added.map(key => [key, null]), ...changed]))) {
     setSyncStatus('error', 'Cancelled sale recovery needs repair', 'mutation');
   }
+  _vaultForget(recoveryKeys.map(key => [key, null])); // another tab's sweep may have copied one already
 }
 
 function _mutationCancelNames(names) {
@@ -5695,14 +5725,16 @@ function _cancelMutationGroup(group, conflicts) {
       }
       for (const copy of copies) {
         const extra = lead + JSON.stringify({ id: entry.id, ..._stripInternalData(copy) });
-        if (_clRecoveryEntries().some(saved => saved.table === entry.key && saved.extra === extra)) continue;
+        // Only a copy in localStorage counts. One in the vault may be a rollback's, on its way out in another tab, and a second copy does no harm.
+        if (_clRecoveryEntries().some(saved => saved.table === entry.key && saved.extra === extra &&
+          localStorage.getItem(CL_RECOVERY_PREFIX + saved.id) !== null)) continue;
         need(clLog('conflict', entry.key, entry.name, extra) === true, 'recovery_copy_not_saved');
       }
     }
     // tokens: the dirty tokens of the new rows, so a marker written for one of them later is known to be a new decision.
     record = JSON.stringify({ ts: Date.now(), groups, answered: [...answers.keys()], gone: [...gone],
       tokens: removed.flatMap(entry => [...cleared[entry.key].get(entry.id)]) });
-    localStorage.setItem(recordKey, record);
+    _keepItem(recordKey, record);
     need(localStorage.getItem(recordKey) === record, 'cancel_record_not_saved');
 
     // 2. Memory, then the refused rows, which write their own Changelog copy.
@@ -5729,7 +5761,7 @@ function _cancelMutationGroup(group, conflicts) {
         const row = _dirtyMarkerRow(marker);
         if (!row) continue;
         const raw = JSON.stringify({ ...marker, rowJson: JSON.stringify(_mutationRollbackRow(entry.key, row, entry.steps)) });
-        localStorage.setItem(key, raw);
+        _keepItem(key, raw);
         need(localStorage.getItem(key) === raw, 'dirty_marker_not_saved');
       }
     }
@@ -5999,26 +6031,14 @@ function saveData(options) {
   });
   let saved = false;
   try {
-    localStorage.setItem(STORAGE_KEY, payload);
+    _keepItem(STORAGE_KEY, payload);
     bumpLocalVersion();
     saved = true;
   } catch(e) {
-    // Quota hit. The version snapshots (full-DB backups) are by far the
-    // heaviest thing in localStorage and are NOT critical - they're mirrored
-    // to Supabase. Free them and retry so the live inventory always persists.
-    console.warn('localStorage write failed, freeing version snapshots and retrying:', e);
-    try {
-      _evictVersionBlobsFromLS();
-      localStorage.setItem(STORAGE_KEY, payload);
-      bumpLocalVersion();
-      saved = true;
-      console.info('[storage] reclaimed space from version snapshots - inventory saved');
-    } catch(e2) {
-      console.warn('localStorage still full after eviction:', e2);
-      // Data is still in memory and will be flushed to Supabase by the debounce -
-      // but a page refresh before that completes would lose the change.
-      if (typeof toast === 'function') toast('⚠ Local storage full - data will only be saved to cloud. Avoid refreshing until the sync indicator turns green.', 6000, true);
-    }
+    console.warn('localStorage write failed, and no confirmed version snapshot was left to free:', e);
+    // Data is still in memory and will be flushed to Supabase by the debounce -
+    // but a page refresh before that completes would lose the change.
+    if (typeof toast === 'function') toast('⚠ Local storage full - data will only be saved to cloud. Avoid refreshing until the sync indicator turns green.', 6000, true);
   }
   if (saved) _syncDiagRecordSuccess('local');
   else _syncDiagRecordFailure('local', 'Local storage could not save the latest changes');
@@ -6051,8 +6071,9 @@ function _persistServerStamps(stamps, label) {
     }
     if (changed) {
       const nextRaw = JSON.stringify(latest);
-      localStorage.setItem(STORAGE_KEY, nextRaw);
+      _keepItem(STORAGE_KEY, nextRaw);
       if (localStorage.getItem(STORAGE_KEY) !== nextRaw) throw new Error('cache_write_not_confirmed');
+      _localWriteProven();
     }
     return true;
   } catch(e) {
@@ -6064,18 +6085,11 @@ function _persistServerStamps(stamps, label) {
 
 function _persistInventoryCacheDirect(label) {
   try {
-    const raw = JSON.stringify({
-      singles: DB.singles, slabs: DB.slabs, sales: DB.sales, etbs: DB.etbs,
-      boosterBoxes: DB.boosterBoxes, boosterPacks: DB.boosterPacks,
-      ebayPurchases: DB.ebayPurchases
-    });
-    localStorage.setItem(STORAGE_KEY, raw);
-    if (localStorage.getItem(STORAGE_KEY) !== raw) throw new Error('cache_write_not_confirmed');
-    bumpLocalVersion();
+    _writeInventoryCache();
     return true;
   } catch (_) {
     warnOnce('storage-key-save-failed', 'Local cache did not save. Your recent edits may not survive a reload.');
-    setSyncStatus('error', label || 'Local cache failed');
+    setSyncStatus('error', label || 'Local cache failed', 'local');
     return false;
   }
 }
@@ -6162,7 +6176,17 @@ function _adoptIdenticalServerCopy(conflict, operation, recovery, key, index) {
   return { ok: true, key, tokens, preserveTrash: false, quiet: true };
 }
 
-// quiet: the caller settles a whole transaction, and shows one message and redraws once at the end.
+function _toastSyncConflict(label) {
+  if (typeof toastError === 'function') toastError('Sync conflict on "' + label + '": the server copy was restored. Your latest local change is in Changelog.');
+}
+// One flush can settle hundreds of conflicts. The toast slot holds one message, so more than three share one.
+const SYNC_CONFLICT_TOASTS = 3;
+function _toastSyncConflicts(labels) {
+  if (labels.length <= SYNC_CONFLICT_TOASTS) { labels.forEach(_toastSyncConflict); return; }
+  if (typeof toastError === 'function') toastError(labels.length + ' sync conflicts: the server copies were restored. Your latest local changes are in Changelog.');
+}
+
+// quiet: the caller settles several rows, and shows the message and redraws itself.
 function _resolveSyncConflict(conflict, operation, recovery, quiet) {
   if (!_validConflict(conflict) || !operation ||
       conflict.table !== operation.table || conflict.id !== operation.id) return { ok: false };
@@ -6242,10 +6266,10 @@ function _resolveSyncConflict(conflict, operation, recovery, quiet) {
     }
   }
   if (!quiet) {
-    if (typeof toastError === 'function') toastError('Sync conflict on "' + label + '": the server copy was restored. Your latest local change is in Changelog.');
+    _toastSyncConflict(label);
     _kjrRerenderTable(key);
   }
-  return { ok: true, key, tokens, preserveTrash: !!recoverySnapshot };
+  return { ok: true, key, tokens, label, preserveTrash: !!recoverySnapshot };
 }
 
 function _applySyncConflict(conflict, operation) {
@@ -6263,6 +6287,13 @@ function _flushDirtyToSupabase() {
   return tracked;
 }
 
+// Before a sync writes here: start-up has put the saved edits back, and the vault has taken what it can. Merging a pull and settling a conflict
+// both need the room.
+async function _readyToSync() {
+  if (_startupRecovery) await _startupRecovery.catch(() => undefined);
+  if (_vaultAvailable() && _vaultMovableKeys().length) await _vaultMakeRoom();
+}
+
 async function _flushDirtyToSupabaseBody() {
   // In a local preview (file:// or localhost) every write is gated off so we
   // never touch prod. Bail BEFORE the loop - otherwise the skipped upserts read
@@ -6270,6 +6301,7 @@ async function _flushDirtyToSupabaseBody() {
   // the local-only rows (silent data loss). Leaving them dirty makes the merge
   // preserve them across refresh.
   if (isLocalhostPreview()) return { status: 'preview', confirmed: false };
+  await _readyToSync();
   // Corrupt authoritative delete state cannot safely distinguish a legitimate
   // upsert from stale resurrection. Keep rows visible and dirty, but freeze
   // every outbound inventory write until the state is repaired.
@@ -6313,6 +6345,8 @@ async function _flushDirtyToSupabaseBody() {
   let anyError = false;
   let mutationQueueBlocked = false;
   const stamps = [];
+  const conflictLabels = [];
+  let unsettled = null; // the local failure of a refused row that could not be settled for want of room
   syncTables:
   for (const { tbl, key, records } of toSync) {
     try {
@@ -6365,32 +6399,32 @@ async function _flushDirtyToSupabaseBody() {
         } else {
           const ops = new Map(dispatch.map(record => [record.id, _upsertOperation(tbl, record.snapshot)]));
           const recordsById = new Map(dispatch.map(record => [record.id, record]));
-          let quiet = 0;
+          let quiet = 0, noticed = 0;
           for (const conflict of outcome.conflicts) {
             const record = recordsById.get(conflict.id);
-            const resolution = record && _resolveSyncConflict(conflict, ops.get(conflict.id));
+            const resolution = record && _resolveSyncConflict(conflict, ops.get(conflict.id), undefined, true);
             if (resolution && resolution.ok) {
               flushed[key].set(conflict.id, new Set([...record.tokens, ...resolution.tokens]));
               if (resolution.quiet) quiet++;
-            }
+              else { noticed++; conflictLabels.push(resolution.label); }
+            } else unsettled = _syncDiagnostics.failures.local || unsettled;
           }
-          if (outcome.conflicts.length > 0 && quiet === outcome.conflicts.length) {
-            // Every conflict settled quietly (identical bytes), so nothing was
-            // discarded and this one-transaction batch committed nothing. Its
-            // other rows go again as the next chunk. A row edited since its
-            // snapshot waits for the next flush rather than sending older
-            // bytes. Each retry is smaller than the batch before it.
-            _syncDiagRetractQuietConflict(outcome);
-            const settled = new Set(outcome.conflicts.map(conflict => conflict.id));
-            const retry = dispatch.filter(record => {
-              if (settled.has(record.id)) return false;
-              const row = DB[key].find(candidate => candidate.id === record.id);
-              return !row || JSON.stringify(row) === record.json;
-            });
-            if (retry.length && retry.length < dispatch.length) chunks.splice(c + 1, 0, retry);
-          } else {
-            anyError = true;
-          }
+          // Every conflict settled quietly (identical bytes), so nothing was discarded and there is no failure to report.
+          if (outcome.conflicts.length > 0 && quiet === outcome.conflicts.length) _syncDiagRetractQuietConflict(outcome);
+          else anyError = true;
+          // One conflict means this one-transaction batch committed nothing.
+          // Its other rows go again as the next chunk, whether the refused ones
+          // were settled or not. A row edited since its snapshot waits for the
+          // next flush rather than sending older bytes. Each retry is smaller
+          // than the batch before it.
+          const refused = new Set(outcome.conflicts.map(conflict => conflict.id));
+          const retry = dispatch.filter(record => {
+            if (refused.has(record.id)) return false;
+            const row = DB[key].find(candidate => candidate.id === record.id);
+            return !row || JSON.stringify(row) === record.json;
+          });
+          if (retry.length && retry.length < dispatch.length) chunks.splice(c + 1, 0, retry);
+          if (noticed) _kjrRerenderTable(key);
         }
       }
     } catch(e) {
@@ -6405,11 +6439,17 @@ async function _flushDirtyToSupabaseBody() {
       // Revisions not included in `flushed` remain dirty for the next retry.
     }
   }
+  _toastSyncConflicts(conflictLabels);
   // Persist the stamped timestamps directly - NOT via the debounced saveData(),
   // which would re-arm _saveTimer and re-enter _flushDirtyToSupabase.
   const stampsSaved = _persistServerStamps(stamps, 'dirty flush');
   _persistDirty(stampsSaved ? flushed : undefined);
   if (!stampsSaved) anyError = true;
+  // A smaller write that fitted afterwards is no proof for a row still waiting for room.
+  if (unsettled && !_syncDiagnostics.failures.local) {
+    _syncDiagnostics.failures.local = unsettled;
+    _syncDiagPersist();
+  }
   if (mutationQueueBlocked) {
     console.warn('[sync] Pending mutation queue changed; ordinary writes are paused');
     setSyncStatus('error', 'Pending sync transaction needs repair', 'mutation');
@@ -6494,9 +6534,9 @@ async function saveAllToSupabase() {
     for (const tbl of tables) {
       const key = _dbKey(tbl);
       if (!snapshots[key].length) continue;
-      // Chunk into batches of 200 to stay under Supabase body size limits
+      // The CAS RPC accepts at most 100 operations per mutation, and sbBatchUpsert sends what it is given as one.
       const chunks = [];
-      for (let i = 0; i < snapshots[key].length; i += 200) chunks.push(snapshots[key].slice(i, i + 200));
+      for (let i = 0; i < snapshots[key].length; i += 100) chunks.push(snapshots[key].slice(i, i + 100));
       for (let c = 0; c < chunks.length; c++) {
         const chunk = chunks[c];
         // If a row changed or was deleted while a prior chunk awaited, skip
@@ -6593,12 +6633,19 @@ function _loadLocalTrash() {
 function _saveLocalTrash() {
   try {
     const payload = JSON.stringify(DB.trash);
-    localStorage.setItem(LOCAL_TRASH_KEY, payload);
+    _keepItem(LOCAL_TRASH_KEY, payload);
     return localStorage.getItem(LOCAL_TRASH_KEY) === payload;
   } catch(e) {
     console.warn('Local trash save failed:', e);
     return false;
   }
+}
+
+// The "done" flag of a one-time clean-up. A flag that cannot be saved only means the clean-up looks again on the next load, so it must not
+// stop the start-up around it.
+function _kjrSaveFlag(key, value) {
+  try { localStorage.setItem(key, value); }
+  catch (error) { console.warn('[storage] clean-up flag not saved, it runs again on the next load:', key, error); }
 }
 
 // ── Async DB init ────────────────────────────────────────────
@@ -6668,7 +6715,7 @@ function migrateData() {
 
   if (dirty) {
     // Update localStorage only - no cloud re-upload triggered
-    try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ singles: DB.singles, slabs: DB.slabs, sales: DB.sales, etbs: DB.etbs, boosterBoxes: DB.boosterBoxes, boosterPacks: DB.boosterPacks, ebayPurchases: DB.ebayPurchases })); bumpLocalVersion(); } catch(e) {
+    try { _writeInventoryCache(); } catch(e) {
       // If this fails the normalised dates only live in memory for this
       // session - they revert on reload and this fixup just reruns next
       // time, so no permanent loss, but still worth a heads-up.
@@ -6942,7 +6989,7 @@ function _applyTombstonesBeforeMerge(tableKey, localRows, dirtySet) {
     const cache = JSON.parse(raw);
     cache[tableKey] = (cache[tableKey] || []).filter(row => !removable.has(row.id));
     const nextRaw = JSON.stringify(cache);
-    localStorage.setItem(STORAGE_KEY, nextRaw);
+    _keepItem(STORAGE_KEY, nextRaw);
     if (localStorage.getItem(STORAGE_KEY) !== nextRaw) throw new Error('cache_write_not_confirmed');
   } catch (e) {
     console.warn('[sync] tombstones could not be saved to the local cache');
@@ -6998,6 +7045,36 @@ function mergeTable(cloudRows, localRows, dirtySet, tableKey) {
     byId.set(id, localRow);
   }
   return [...byId.values()];
+}
+
+let _startupRecovery = null; // _recoverAtStart while it runs. A dirty flush waits for it, or a row could go up without its saved edit.
+
+// The part of start-up that puts saved work back before anything reads the cloud. Returns whether an edit was put back.
+async function _recoverAtStart() {
+  // The vault goes first: everything from here on may need the room it makes.
+  const revisionAtWait = _dirtyRevisionCounter;
+  if (_vaultAvailable()) await _vaultMakeRoom();
+  // When v2 is absent, _readDeleteState uses both legacy arrays for initDB's
+  // first filter. Migrate them under the shared lock now, before any cloud
+  // merge or retry.
+  await _ensureDeleteStateV2();
+
+  // DB is now initialised and the shared cache has been hydrated. Only at
+  // this point can a legacy v1 dirty ID be upgraded to a v2 marker carrying
+  // its exact row bytes. Existing recoverable foreign markers suppress a
+  // synthetic cache-derived marker, so stale shared bytes cannot outrank an
+  // orphan edit from another tab.
+  _persistDirty();
+
+  // Per-token dirty snapshots are the durable recovery source for edits that
+  // another tab overwrote in the shared whole-DB cache. Replay them before any
+  // cloud merge or flush, including when the cached row is absent entirely.
+  // The cloud conflict rule may still replace a recovered row when its
+  // server timestamp is strictly newer.
+  const recovered = _recoverDirtyV2Snapshots(revisionAtWait);
+  if (recovered.length > 0) _persistRecoveredDirtyRows(recovered);
+  _adoptCancelledMutations(true);
+  return recovered.length > 0;
 }
 
 async function initDB() {
@@ -7070,30 +7147,15 @@ async function initDB() {
 
   // The synchronous quick-paint above deliberately stays before initDB's
   // first await. features.js has one-time migrations that run immediately
-  // after app.js and expect the cached DB to be hydrated already. When v2 is
-  // absent, _readDeleteState uses both legacy arrays for this first filter.
-  // Migrate them under the shared lock now, before any cloud merge or retry.
-  await _ensureDeleteStateV2();
-
-  // DB is now initialised and the shared cache has been hydrated. Only at
-  // this point can a legacy v1 dirty ID be upgraded to a v2 marker carrying
-  // its exact row bytes. Existing recoverable foreign markers suppress a
-  // synthetic cache-derived marker, so stale shared bytes cannot outrank an
-  // orphan edit from another tab.
-  _persistDirty();
-
-  // Per-token dirty snapshots are the durable recovery source for edits that
-  // another tab overwrote in the shared whole-DB cache. Replay them before any
-  // cloud merge or flush, including when the cached row is absent entirely.
-  // The cloud conflict rule below may still replace a recovered row when its
-  // server timestamp is strictly newer.
-  const recoveredDirtyRows = _recoverDirtyV2Snapshots();
-  if (recoveredDirtyRows.length > 0) {
-    _persistRecoveredDirtyRows(recoveredDirtyRows);
+  // after app.js and expect the cached DB to be hydrated already.
+  let recoveredEdits = false;
+  _startupRecovery = _recoverAtStart();
+  try { recoveredEdits = await _startupRecovery; }
+  finally { _startupRecovery = null; }
+  if (recoveredEdits) {
     if (!shownLocal) showPage('dashboard');
     shownLocal = true;
   }
-  _adoptCancelledMutations(true);
 
   if (!shownLocal) {
     if (main) main.innerHTML = '<div class="hig-loading"><div class="hig-spinner"></div><div class="hig-loading-text">Loading inventory from cloud…</div></div>';
@@ -7135,7 +7197,7 @@ async function initDB() {
       // Data integrity: this writes the freshly-merged primary tables (cloud
       // + any still-dirty local edits) to the local cache. A failure here
       // means the merge result only lives in memory for this session.
-      try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ singles: DB.singles, slabs: DB.slabs, sales: DB.sales, etbs: DB.etbs, boosterBoxes: DB.boosterBoxes, boosterPacks: DB.boosterPacks, ebayPurchases: DB.ebayPurchases })); bumpLocalVersion(); } catch(e) {
+      try { _writeInventoryCache(); } catch(e) {
         console.error('[storage] STORAGE_KEY save failed after primary-table cloud merge:', e);
         warnOnce('storage-key-save-failed', 'Local cache did not save. Your recent edits may not survive a reload.');
       }
@@ -7183,7 +7245,7 @@ async function initDB() {
       DB.boosterPacks  = mergeTable(sbBp,   DB.boosterPacks || [], _dirty.boosterPacks, 'boosterPacks');
       DB.ebayPurchases = mergeTable(sbEbay, DB.ebayPurchases || [], _dirty.ebayPurchases, 'ebayPurchases');
       // Same as the primary-table merge above, for the secondary/sealed tables.
-      try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ singles: DB.singles, slabs: DB.slabs, sales: DB.sales, etbs: DB.etbs, boosterBoxes: DB.boosterBoxes, boosterPacks: DB.boosterPacks, ebayPurchases: DB.ebayPurchases })); } catch(e) {
+      try { _writeInventoryCache(); } catch(e) {
         console.error('[storage] STORAGE_KEY save failed after secondary-table cloud merge:', e);
         warnOnce('storage-key-save-failed', 'Local cache did not save. Your recent edits may not survive a reload.');
       }
@@ -7199,7 +7261,7 @@ async function initDB() {
     // ── One-time migration: run only if not already done ──
     if (!localStorage.getItem('pokeinv_migrated_v2')) {
       migrateData();
-      localStorage.setItem('pokeinv_migrated_v2', '1');
+      _kjrSaveFlag('pokeinv_migrated_v2', '1');
     }
 
     // ── Session 1 migration: backfill fees=0 and channel='Carousell' on ──
@@ -7213,7 +7275,7 @@ async function initDB() {
         if (changed) { markDirty('sales', s.id); n++; }
       });
       if (n > 0) { saveData(); console.info('[v3 migration] backfilled ' + n + ' sales'); }
-      localStorage.setItem('pokeinv_migrated_v3', '1');
+      _kjrSaveFlag('pokeinv_migrated_v3', '1');
     }
 
     // ── Session 2 migration: canonicalise legacy short-form condition ('NM' ──
@@ -7241,7 +7303,7 @@ async function initDB() {
       if (n > 0) { saveData(); await saveAllToSupabase(); }
       if (nt > 0) _saveLocalTrash();
       if (n > 0 || nt > 0) console.info('[v4 migration] canonicalised condition on ' + n + ' single(s) and ' + nt + ' trash snapshot(s)');
-      localStorage.setItem('pokeinv_migrated_v4', '1');
+      _kjrSaveFlag('pokeinv_migrated_v4', '1');
     }
 
     // ── Retry any dirty items persisted from a previous failed sync ──
@@ -9997,6 +10059,233 @@ function cmdConfirmSell() {
   closeCmdBar();
 }
 
+// =========== RECOVERY VAULT (PKMN-111) ===========
+// Conflict copies and pending version uploads are written to localStorage, then moved to IndexedDB so they cannot fill it. The vault is one
+// key/value store: the original localStorage key and its exact text. Readers see localStorage and _vaultMirror, a copy of the vault in memory.
+// Two rules keep the last copy of an entry safe:
+//   - The localStorage key goes only once the vault transaction has completed and the text read back from it is the same.
+//   - Whoever settles an entry (upload acknowledged, version deleted, cancellation rolled back) removes the localStorage key first, then the
+//     vault copy (_vaultForget). Any other missing key may be another tab's finished move, so the vault copy stays.
+// With no working IndexedDB nothing moves and nothing is removed.
+const VAULT_DB = 'kjr-recovery-vault';
+const VAULT_STORE = 'entries';
+const VAULT_OPEN_MS = 1500; // Safari can leave an open unanswered for ever
+const VAULT_TX_MS = 3000;
+const VAULT_WAIT_MS = 5000; // the longest start-up or a flush waits. A longer sweep carries on behind them.
+const VAULT_BATCH_ROWS = 50;
+const VAULT_BATCH_CHARS = 500000;
+let _vaultMirror = new Map(); // key to text, as last read from the vault
+let _vaultChain = Promise.resolve(); // this tab's vault work, one task at a time
+let _vaultReading = null; // a refresh that has not started yet, shared by everyone who asks before it does
+const _vaultOwed = new Map(); // settled entries still to be deleted from the vault: key to its exact text, or null for any text
+
+function _vaultAvailable() {
+  try { return typeof indexedDB !== 'undefined' && !!indexedDB && typeof indexedDB.open === 'function'; }
+  catch (_) { return false; }
+}
+
+// One transaction on its own connection. Resolves after it has completed, rejects on any failure and aborts what it can.
+function _vaultTx(mode, work) {
+  return new Promise((resolve, reject) => {
+    let db = null, tx = null, timer = null, done = false;
+    const finish = error => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (error) { try { if (tx) tx.abort(); } catch (_) { /* It has ended already. */ } }
+      try { if (db) db.close(); } catch (_) {}
+      if (error) reject(error);
+      else resolve();
+    };
+    const limit = (ms, message) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => finish(Object.assign(new Error(message), { vaultSlow: true })), ms);
+    };
+    limit(VAULT_OPEN_MS, 'vault_open_timeout');
+    const request = indexedDB.open(VAULT_DB, 1);
+    request.onupgradeneeded = () => { request.result.createObjectStore(VAULT_STORE); };
+    request.onblocked = () => finish(new Error('vault_blocked'));
+    request.onerror = () => finish(request.error || new Error('vault_open_failed'));
+    request.onsuccess = () => {
+      if (done) { try { request.result.close(); } catch (_) {} return; } // answered after the timeout: close it, touch nothing
+      try {
+        db = request.result;
+        limit(VAULT_TX_MS, 'vault_transaction_timeout');
+        tx = db.transaction(VAULT_STORE, mode, mode === 'readwrite' ? { durability: 'strict' } : undefined);
+        tx.oncomplete = () => finish();
+        tx.onerror = tx.onabort = () => finish(tx.error || new Error('vault_transaction_aborted'));
+        work(tx.objectStore(VAULT_STORE));
+      } catch (error) { finish(error); }
+    };
+  });
+}
+
+// Never rejects: a vault that fails leaves everything where it was.
+function _vaultRun(task) {
+  const run = _vaultChain.then(task).catch(error => {
+    console.warn('[vault] recovery copies stay where they are:', error);
+    return false;
+  });
+  _vaultChain = run;
+  return run;
+}
+
+// Deletes what is owed, from the mirror too: a load or a move that was under way may have put a settled entry back there.
+async function _vaultPayOwed() {
+  if (!_vaultOwed.size) return;
+  const owed = new Map(_vaultOwed);
+  await _vaultTx('readwrite', store => owed.forEach((raw, key) => {
+    if (raw === null) { store.delete(key); return; }
+    const found = store.get(key);
+    found.onsuccess = () => { if (found.result === raw) store.delete(key); };
+  }));
+  owed.forEach((raw, key) => {
+    if (raw === null || _vaultMirror.get(key) === raw) _vaultMirror.delete(key);
+    if (_vaultOwed.get(key) === raw) _vaultOwed.delete(key);
+  });
+}
+
+// entries: [key, exact text] pairs that are settled and gone from localStorage. null as the text deletes the key whatever it holds, only for a key
+// this tab made and is taking back.
+function _vaultForget(entries) {
+  if (!entries.length || !_vaultAvailable()) return;
+  for (const [key, raw] of entries) {
+    _vaultOwed.set(key, raw);
+    if (raw === null || _vaultMirror.get(key) === raw) _vaultMirror.delete(key);
+  }
+  _vaultRun(_vaultPayOwed);
+}
+
+// Reads the vault into the mirror. Returns whether the mirror changed.
+async function _vaultLoad() {
+  await _vaultPayOwed();
+  const stored = new Map();
+  await _vaultTx('readonly', store => {
+    const keys = store.getAllKeys(), values = store.getAll();
+    values.onsuccess = () => keys.result.forEach((key, index) => stored.set(key, values.result[index]));
+  });
+  for (const [key, raw] of stored) if (typeof raw !== 'string') stored.delete(key);
+  const changed = stored.size !== _vaultMirror.size || [...stored].some(([key, raw]) => _vaultMirror.get(key) !== raw);
+  _vaultMirror = stored;
+  return changed;
+}
+function _vaultRefresh() {
+  if (!_vaultAvailable()) return Promise.resolve(false);
+  if (!_vaultReading) _vaultReading = _vaultRun(() => { _vaultReading = null; return _vaultLoad(); });
+  return _vaultReading;
+}
+
+function _vaultLocalRaw(key) { try { return localStorage.getItem(key); } catch (_) { return undefined; } }
+
+function _vaultMovableKeys() {
+  const keys = [];
+  try {
+    for (let index = 0; index < localStorage.length; index++) {
+      const key = localStorage.key(index);
+      if (key && (key.startsWith(CL_RECOVERY_PREFIX) || key.startsWith(VER_PENDING_PREFIX))) keys.push(key);
+    }
+  } catch (_) { return []; }
+  return keys;
+}
+
+// The largest entries first, they give the most room back.
+function _vaultBatches() {
+  const batches = [];
+  let room = 0;
+  for (const [key, raw] of _vaultMovableKeys().map(key => [key, _vaultLocalRaw(key)]).filter(([, raw]) => typeof raw === 'string')
+    .sort((left, right) => right[1].length - left[1].length)) {
+    const batch = batches[batches.length - 1];
+    if (batch && batch.length < VAULT_BATCH_ROWS && raw.length <= room) { batch.push([key, raw]); room -= raw.length; }
+    else { batches.push([[key, raw]]); room = VAULT_BATCH_CHARS - raw.length; }
+  }
+  return batches;
+}
+
+// exclusive: this tab holds the lock every sweep takes, so no other sweep can be the reason a key went missing.
+async function _vaultMove(batch, exclusive) {
+  const moving = new Map();
+  await _vaultTx('readwrite', store => batch.forEach(([key, raw]) => {
+    const found = store.get(key);
+    found.onsuccess = () => {
+      // Checked inside the write transaction, which the browser runs one at a time across tabs. An entry settled before this is missing here,
+      // and one settled later has its vault copy deleted by a transaction that follows this one.
+      if (_vaultLocalRaw(key) !== raw) return;
+      if (found.result !== raw) store.put(raw, key);
+      moving.set(key, { raw, created: found.result === undefined });
+    };
+  }));
+  if (!moving.size) return;
+  const stored = new Map();
+  await _vaultTx('readonly', store => moving.forEach((entry, key) => {
+    const found = store.get(key);
+    found.onsuccess = () => stored.set(key, found.result);
+  }));
+  for (const [key, { raw, created }] of moving) {
+    const local = _vaultLocalRaw(key), copy = stored.get(key);
+    if (copy !== raw) {
+      console.warn('[vault] the copy read back differs, the original stays in localStorage:', key);
+      if (local === raw && copy !== undefined) _vaultOwed.set(key, copy); // the damaged copy goes, by its exact text
+    } else if (local === raw) {
+      _vaultMirror.set(key, raw);
+      localStorage.removeItem(key);
+    } else if (local === null && created && exclusive) {
+      _vaultOwed.set(key, raw); // settled while it was being copied, and the only vault copy is the one made here
+    } else if (local === null) {
+      _vaultMirror.set(key, raw); // another tab's sweep finished the move
+    }
+  }
+  await _vaultPayOwed();
+}
+
+function _vaultSweep() {
+  return _vaultRun(async () => {
+    await _vaultLoad();
+    if (!_vaultMovableKeys().length) return;
+    const moveAll = async exclusive => {
+      for (const batch of _vaultBatches()) {
+        try { await _vaultMove(batch, exclusive); }
+        catch (error) {
+          if (error && error.vaultSlow) throw error;
+          console.warn('[vault] these recovery copies stay in localStorage:', error);
+        }
+      }
+    };
+    const locks = typeof navigator !== 'undefined' && navigator.locks;
+    if (!locks || typeof locks.request !== 'function') return moveAll(false);
+    // Another tab is sweeping: leave it to that one.
+    return locks.request('kjr-recovery-vault', { ifAvailable: true }, lock => lock ? moveAll(true) : undefined);
+  });
+}
+
+// For a caller that needs the room: waits for the sweep, but never for long.
+function _vaultMakeRoom() {
+  return new Promise(resolve => {
+    const timer = setTimeout(resolve, VAULT_WAIT_MS);
+    _vaultSweep().then(() => { clearTimeout(timer); resolve(); });
+  });
+}
+
+// What the synchronous code reads: localStorage, then the mirror. A key in both is one entry and localStorage wins.
+function _storedItem(key) {
+  const raw = localStorage.getItem(key);
+  return raw === null && _vaultMirror.has(key) ? _vaultMirror.get(key) : raw;
+}
+function _storedEntries(prefix) {
+  const entries = new Map([..._vaultMirror].filter(([key]) => key.startsWith(prefix)));
+  for (let index = 0; index < localStorage.length; index++) {
+    const key = localStorage.key(index);
+    if (!key || !key.startsWith(prefix)) continue;
+    const raw = localStorage.getItem(key);
+    if (raw !== null) entries.set(key, raw);
+  }
+  return entries;
+}
+// Only for a settled entry, with the text the caller checked.
+function _removeStoredItem(key, raw) {
+  if (localStorage.getItem(key) === raw) localStorage.removeItem(key);
+  _vaultForget([[key, raw]]);
+}
+
 // =========== CHANGELOG ===========
 const CL_KEY = 'pokeinv_changelog';
 const CL_LIMIT = 500;
@@ -10013,11 +10302,9 @@ function _clStoredEntries() {
 function _clRecoveryEntries() {
   const entries = [];
   try {
-    for (let index = 0; index < localStorage.length; index++) {
-      const key = localStorage.key(index);
-      if (!key || !key.startsWith(CL_RECOVERY_PREFIX)) continue;
+    for (const [key, raw] of _storedEntries(CL_RECOVERY_PREFIX)) {
       try {
-        const entry = JSON.parse(localStorage.getItem(key));
+        const entry = JSON.parse(raw);
         if (entry && entry.action === 'conflict' && typeof entry.id === 'string' &&
             key === CL_RECOVERY_PREFIX + entry.id && Number.isFinite(entry.ts) &&
             typeof entry.table === 'string' && typeof entry.detail === 'string' &&
@@ -10035,11 +10322,12 @@ function clLog(action, table, detail, extra) {
     try {
       const key = CL_RECOVERY_PREFIX + entry.id;
       const raw = JSON.stringify(entry);
-      if (localStorage.getItem(key) !== null) throw new Error('recovery_key_collision');
+      if (_storedItem(key) !== null) throw new Error('recovery_key_collision');
       if (_clRecoveryKeys) _clRecoveryKeys.push(key);
-      localStorage.setItem(key, raw);
+      _keepItem(key, raw);
       recoveryDurable = localStorage.getItem(key) === raw;
       if (!recoveryDurable) return false;
+      _localWriteProven();
     } catch (e) {
       console.warn('[changelog] conflict recovery save failed:', e);
       return false;
@@ -10480,8 +10768,13 @@ async function _redoLastBody() {
 const VER_KEY = 'pokeinv_versions';
 const VER_PENDING_PREFIX = 'pokeinv_version_upload:';
 const VER_LS_KEEP_FULL = 2;
+// When a write that matters last had to push the cached copies out. They are not cached again for 30 days, or every backup would fill the storage
+// and the next conflict empty it. The version list then reads them from the cloud.
+const VER_NO_ROOM_KEY = 'pokeinv_versions_no_room';
+const VER_NO_ROOM_MS = 30 * 86400000;
 let _versionsCache = null;
 let _versionUploadFlight = null;
+let _versionsEvictedRaw = null; // the stored list once nothing in it can go, so a full storage does not read it again for every row of a flush
 
 function _versionCloudConfirmed(version) {
   return !!version && Number.isSafeInteger(version._serverVersion) && version._serverVersion >= 1;
@@ -10497,10 +10790,8 @@ function _readVersionCache() {
 function _pendingVersionUploads() {
   const entries = [];
   try {
-    for (let i = 0; i < localStorage.length; i++) {
-      const key = localStorage.key(i);
-      if (!key || !key.startsWith(VER_PENDING_PREFIX)) continue;
-      const entry = JSON.parse(localStorage.getItem(key));
+    for (const [key, raw] of _storedEntries(VER_PENDING_PREFIX)) {
+      const entry = JSON.parse(raw);
       if (!entry || !MUTATION_UUID_RE.test(entry.mutation_id) || !entry.version ||
           typeof entry.version.id !== 'string' || key !== VER_PENDING_PREFIX + entry.version.id ||
           typeof entry.version.data !== 'string' || !entry.operation ||
@@ -10553,7 +10844,7 @@ function _queueVersionUpload(ver) {
   try {
     const raw = JSON.stringify(entry);
     const key = VER_PENDING_PREFIX + ver.id;
-    localStorage.setItem(key, raw);
+    _keepItem(key, raw);
     return localStorage.getItem(key) === raw ? entry : null;
   } catch (_) { return null; }
 }
@@ -10579,24 +10870,35 @@ function _cacheVersions(versions, acknowledgedId, removedId) {
     localStorage.setItem(VER_KEY, raw);
     return localStorage.getItem(VER_KEY) === raw;
   };
-  try { return writeLite(VER_LS_KEEP_FULL); }
+  try { return writeLite(Date.now() - Number(localStorage.getItem(VER_NO_ROOM_KEY)) < VER_NO_ROOM_MS ? 0 : VER_LS_KEEP_FULL); }
   catch (_) { try { return writeLite(0); } catch (_) { return false; } }
 }
 
+// Drops the full copies of cloud-confirmed snapshots, from memory too, or the next _cacheVersions would write them back. An unconfirmed one keeps
+// both. Returns whether it made room.
 function _evictVersionBlobsFromLS() {
+  let raw = null;
   try {
-    const raw = localStorage.getItem(VER_KEY);
-    if (!raw) return;
+    raw = localStorage.getItem(VER_KEY);
+    if (!raw || raw === _versionsEvictedRaw) return false;
     const cached = JSON.parse(raw);
     if (!Array.isArray(cached)) throw new Error('invalid_version_cache');
-    const versions = cached.map(version => {
+    const next = JSON.stringify(cached.map(version => {
       if (!_versionCloudConfirmed(version)) return version;
       const { data, ...meta } = version;
       return meta;
-    });
-    localStorage.setItem(VER_KEY, JSON.stringify(versions));
-  } catch (_) { console.warn('[versions] Cache cleanup failed; unconfirmed backups were retained'); }
-  _versionsCache = null;
+    }));
+    if (next.length < raw.length) localStorage.setItem(VER_KEY, next);
+    _versionsEvictedRaw = localStorage.getItem(VER_KEY);
+    if (_versionsEvictedRaw === raw) return false;
+    _versionsCache = _versionsCache && _versionsCache.filter(version => !_versionCloudConfirmed(version));
+    try { localStorage.setItem(VER_NO_ROOM_KEY, String(Date.now())); } catch (_) { /* Then the next eviction says so. */ }
+    return true;
+  } catch (_) {
+    _versionsEvictedRaw = raw;
+    console.warn('[versions] Cache cleanup failed; unconfirmed backups were retained');
+    return false;
+  }
 }
 
 async function sbFetchVersions() {
@@ -10624,8 +10926,10 @@ async function _sendVersionUpload(entry, ver) {
   const originalRaw = JSON.stringify(entry);
   try {
     // A replay never manufactures a new create from a stale scan. Another
-    // tab may already have acknowledged or replaced this exact entry.
-    if (localStorage.getItem(key) !== originalRaw) return false;
+    // tab may already have acknowledged or replaced this exact entry, so one
+    // that is only in the vault is read from there again first.
+    if (localStorage.getItem(key) === null) await _vaultRefresh();
+    if (_storedItem(key) !== originalRaw) return false;
     const outcome = await _syncMutate([entry.operation], entry.mutation_id);
     if (!outcome.ok) return false;
     const result = outcome.results.find(row => row.table === 'versions' && row.id === entry.version.id);
@@ -10634,9 +10938,9 @@ async function _sendVersionUpload(entry, ver) {
     if (ver) { ver._serverVersion = result.row_version; delete ver._pendingUpload; }
     // Persist proof before removing the outbox, and never remove a newer
     // entry created while this acknowledgement was in flight.
-    if (localStorage.getItem(key) === originalRaw &&
+    if (_storedItem(key) === originalRaw &&
         _cacheVersions(_mergeVersionRecords(loadVersions(), [acknowledged]), acknowledged.id) &&
-        localStorage.getItem(key) === originalRaw) localStorage.removeItem(key);
+        _storedItem(key) === originalRaw) _removeStoredItem(key, originalRaw);
     return true;
   } catch (_) {
     console.warn('Could not save version to Supabase');
@@ -10652,17 +10956,19 @@ async function sbSaveVersion(ver) {
 function _flushPendingVersionUploads() {
   if (_versionUploadFlight) return _versionUploadFlight;
   _versionUploadFlight = (async () => {
+    // Another tab may have moved an upload to the vault and closed since.
+    if (_vaultAvailable() && _kjrAuthSession && !isLocalhostPreview()) await _vaultRefresh();
     const pending = _pendingVersionUploads();
     if (!pending || isLocalhostPreview() || !_kjrAuthSession || !SB_HDR.Authorization) return false;
     for (const entry of pending) {
       let currentRaw;
-      try { currentRaw = localStorage.getItem(VER_PENDING_PREFIX + entry.version.id); }
+      try { currentRaw = _storedItem(VER_PENDING_PREFIX + entry.version.id); }
       catch (_) { return false; }
       if (currentRaw !== JSON.stringify(entry)) continue;
       if (!await _sendVersionUpload(entry)) {
         // A peer acknowledgement between the read above and send is settled
         // work, not a reason to recreate its outbox record.
-        if (localStorage.getItem(VER_PENDING_PREFIX + entry.version.id) !== currentRaw) continue;
+        if (_storedItem(VER_PENDING_PREFIX + entry.version.id) !== currentRaw) continue;
         return false;
       }
     }
@@ -10830,11 +11136,11 @@ async function deleteVersion(id) {
   }
   try {
     // Compare before clearing: never remove a replacement upload entry.
-    const current = localStorage.getItem(VER_PENDING_PREFIX + id);
+    const current = _storedItem(VER_PENDING_PREFIX + id);
     if (current && (!entry || current !== JSON.stringify(entry))) {
       toastError('Version changed while deleting. Refresh history before retrying.'); return;
     }
-    localStorage.removeItem(VER_PENDING_PREFIX + id);
+    if (current !== null) _removeStoredItem(VER_PENDING_PREFIX + id, current);
   } catch (_) { toastError('Version cleanup could not be saved on this device'); return; }
   _cacheVersions(loadVersions().filter(v => v.id !== id), undefined, id);
   renderVerList();
@@ -12511,7 +12817,11 @@ function showPage(name) {
   if (name === 'boosterPacks' && typeof renderBoosterPacks === 'function')  renderBoosterPacks();
   if (name === 'ebay'         && typeof renderEbayPurchases === 'function') renderEbayPurchases();
   if (name === 'listing') { populateListingSelect(); renderListingTracker(); }
-  if (name === 'changelog') renderChangelog();
+  if (name === 'changelog') {
+    renderChangelog();
+    // Conflict copies another tab has moved to the vault since this one last read it
+    _vaultRefresh().then(changed => { if (changed && _kjrCurrentPage === 'changelog') renderChangelog(); });
+  }
   if (name === 'trash') { renderTrash(); purgeExpiredTrash(); }
   if (name === 'dealer' && typeof window.renderDealerDesk === 'function') window.renderDealerDesk();
   if (name === 'dealerProduction' && typeof window.renderDealerDeskProduction === 'function') window.renderDealerDeskProduction();
@@ -15068,7 +15378,7 @@ function _restoreModalSaveState(state, cachePayload) {
     }
     if (!foreignMarkerChanged) {
       if (state.dirtyRaw === null) localStorage.removeItem(DIRTY_LS_KEY);
-      else localStorage.setItem(DIRTY_LS_KEY, state.dirtyRaw);
+      else _keepItem(DIRTY_LS_KEY, state.dirtyRaw);
     } else {
       _persistDirty();
     }
@@ -15082,11 +15392,11 @@ function _restoreModalSaveState(state, cachePayload) {
     const attempted = JSON.stringify(cachePayload);
     if (localStorage.getItem(STORAGE_KEY) === attempted) {
       if (state.storageRaw === null) localStorage.removeItem(STORAGE_KEY);
-      else localStorage.setItem(STORAGE_KEY, state.storageRaw);
+      else _keepItem(STORAGE_KEY, state.storageRaw);
       if (state.version === null) localStorage.removeItem(LS_VERSION_KEY);
-      else localStorage.setItem(LS_VERSION_KEY, state.version);
+      else _keepItem(LS_VERSION_KEY, state.version);
       if (state.versionTime === null) localStorage.removeItem(LS_VERSION_KEY + '_time');
-      else localStorage.setItem(LS_VERSION_KEY + '_time', state.versionTime);
+      else _keepItem(LS_VERSION_KEY + '_time', state.versionTime);
     }
   } catch (_) {}
 }
@@ -19430,7 +19740,7 @@ async function fetchPriceFromTcgdex(item) {
   // Pre-populate localStorage for backward compat - but the proxy is the
   // authoritative path now, and the proxy uses Cloudflare-side secrets, not
   // these values. Once you fully cut over, you can delete this literal.
-  if (!localStorage.getItem(PPT_KEY_STORAGE))  localStorage.setItem(PPT_KEY_STORAGE,  '');
+  if (!localStorage.getItem(PPT_KEY_STORAGE))  _kjrSaveFlag(PPT_KEY_STORAGE,  '');
   if (!window._kjrKeyWarnShown && !PRICE_PROXY_BASE) {
     console.warn('[Kujira] Price-API keys are baked into source. See TODO comment above. Rotate + proxy via Cloudflare Worker before public deploy.');
     window._kjrKeyWarnShown = true;
@@ -24264,10 +24574,10 @@ function resetCurrentView() {
   // If DB has rows already, skip the migration - it's only meant to fire on
   // the very first load before any inventory exists.
   if ((DB.singles||[]).length || (DB.slabs||[]).length) {
-    localStorage.setItem(flag, '1');
+    _kjrSaveFlag(flag, '1');
     return;
   }
-  localStorage.setItem(flag, '1');
+  _kjrSaveFlag(flag, '1');
 })();
 
 // One-time cleanup: the orphaned market_prices cache (window._priceLookup,

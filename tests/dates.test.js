@@ -4,6 +4,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { loadApp, isDate, plain } = require('./harness.js');
+const { setClock } = require('./clock.js');
 
 test('dates: toDateMmmYyyy - ISO "2025-08-23" -> "23 Aug 2025"', async () => {
   const { ctx } = await loadApp();
@@ -208,28 +209,34 @@ test('dates: normaliseToMonthYear - leap-day validation', async () => {
   assert.ok(consoleWarnings.some(w => w.includes('2025-02-29')));
 });
 
+// Both on a fixed clock (tests/clock.js): counted from the real day, three days on from 29 December is 1 January, which is not later in the year.
+// Midday UTC, so the local day is the same in nearly every zone, and the dates are at least a day away from it.
+const YEARLESS = [['2026-07-15', { later: ['18 Jul', '31 Dec'], earlier: ['12 Jul', '1 Jan'] }],
+  ['2026-12-29', { later: ['31 Dec'], earlier: ['26 Dec', '1 Jan'] }], ['2026-01-03', { later: ['6 Jan', '31 Dec'], earlier: ['1 Jan'] }]];
+
 test('dates: _parseHistDate - yearless date later in the year than today rolls back to the prior year', async () => {
-  const { ctx } = await loadApp();
-  const now = new Date();
-  const future = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 3);
-  const monthAbbr = future.toLocaleString('en-US', { month: 'short' });
-  const dateStr = `${future.getDate()} ${monthAbbr}`;
-  const result = ctx._parseHistDate(dateStr);
-  assert.ok(isDate(result) && !isNaN(result.getTime()), 'should still parse to a valid Date');
-  assert.ok(result.getTime() <= now.getTime(), 'a "future" yearless date rolls back to last year, landing at/before now');
-  assert.strictEqual(result.getFullYear(), now.getFullYear() - 1);
+  const app = await loadApp();
+  for (const [today, { later }] of YEARLESS) {
+    const clock = setClock(app, today + 'T12:00:00Z');
+    for (const text of later) {
+      const result = app.ctx._parseHistDate(text);
+      assert.ok(isDate(result) && !isNaN(result.getTime()), 'should still parse to a valid Date');
+      assert.ok(result.getTime() <= clock.now, 'a "future" yearless date rolls back to last year, landing at/before now');
+      assert.strictEqual(result.getFullYear(), 2025, text + ' on ' + today);
+    }
+  }
 });
 
 test('dates: _parseHistDate - yearless date earlier in the year than today stays in the current year', async () => {
-  const { ctx } = await loadApp();
-  const now = new Date();
-  const past = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 3);
-  if (past.getFullYear() !== now.getFullYear()) return; // skip near a year boundary, not the behaviour under test
-  const monthAbbr = past.toLocaleString('en-US', { month: 'short' });
-  const dateStr = `${past.getDate()} ${monthAbbr}`;
-  const result = ctx._parseHistDate(dateStr);
-  assert.ok(isDate(result) && !isNaN(result.getTime()));
-  assert.strictEqual(result.getFullYear(), now.getFullYear());
+  const app = await loadApp();
+  for (const [today, { earlier }] of YEARLESS) {
+    setClock(app, today + 'T12:00:00Z');
+    for (const text of earlier) {
+      const result = app.ctx._parseHistDate(text);
+      assert.ok(isDate(result) && !isNaN(result.getTime()));
+      assert.strictEqual(result.getFullYear(), 2026, text + ' on ' + today);
+    }
+  }
 });
 
 test('dates: _parseHistDate - ISO "YYYY-MM-DD" parses directly, empty -> null', async () => {

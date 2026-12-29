@@ -182,7 +182,7 @@ test('entry-sync: a same-row edit during an in-flight acknowledgement remains du
     'reload retains the newer same-row edit as dirty');
 });
 
-test('entry-sync: a controlled version conflict keeps the new local row queued and reports the conflict', async () => {
+test('entry-sync: a controlled version conflict is reported and the new local row still uploads in the same flush', async () => {
   const seed = seedRow();
   const loaded = await hostedApp({ seed: { singles: [seed] } });
   const { ctx, document, fetchMock } = loaded;
@@ -191,7 +191,8 @@ test('entry-sync: a controlled version conflict keeps the new local row queued a
   const seedInMemory = ctx.DB.singles.find(row => row.id === seed.id);
   seedInMemory.name = 'Local seed edit';
   ctx.markDirty('singles', seed.id, seedInMemory);
-  fetchMock.route('/sync/v2/mutate', (url, opts) => jsonResponse({
+  let markerAtRetry = null;
+  fetchMock.route('/sync/v2/mutate', [async () => jsonResponse({
     ok: false,
     code: 'version_conflict',
     conflicts: [{
@@ -205,16 +206,20 @@ test('entry-sync: a controlled version conflict keeps the new local row queued a
       },
       tombstone: null,
     }],
-  }, 409));
+  }, 409), async (url, opts) => {
+    markerAtRetry = markerFor(loaded, 'singles', added.id);
+    return syncSuccessResponse(opts);
+  }]);
 
-  await ctx._flushDirtyToSupabase();
+  const result = await ctx._flushDirtyToSupabase();
   assert.ok(ctx.DB.singles.some(row => row.id === added.id && row.name === 'Eevee 173'),
     'a conflict on the seed does not remove the new local row');
-  assert.equal(dirtyHas(loaded, 'singles', added.id), true, 'the unacknowledged new row remains dirty');
-  assert.ok(markerFor(loaded, 'singles', added.id), 'the unacknowledged new row marker remains durable');
+  assert.ok(markerAtRetry, 'the new row marker is durable until the server has acknowledged it');
+  assert.deepEqual(syncOperations(fetchMock).slice(-1).map(op => op.id), [added.id], 'the retry holds the new row alone');
+  assert.equal(dirtyHas(loaded, 'singles', added.id), false, 'the new row is not held back by the conflict (PKMN-111)');
+  assert.equal(result.status, 'error', 'a real conflict is still reported');
   assert.equal(ctx._syncDiagnostics.failures.write.code, 'version_conflict');
-  assert.equal(ctx._syncStatus, 'error');
-  assert.equal(ctx._syncDiagPendingSnapshot().totals.dirty, 1);
+  assert.equal(ctx._syncDiagPendingSnapshot().totals.dirty, 0);
 });
 
 test('entry-sync: a controlled transport failure keeps the new local row and reports network_error', async () => {

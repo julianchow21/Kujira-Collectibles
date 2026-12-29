@@ -1158,8 +1158,9 @@ const KJR_EBAY_PIPELINE = ['Paid','Shipping to Buyandship','At Buyandship','Read
 
 // One-time migration: bring legacy status values into the new pipeline.
 // Old "Ordered" → "Paid" (the buyer paid; eBay considers it ordered).
-// Old "Received" → "Completed" + _historical so the row won't trigger the
-// inventory-push modal (these are already in the inventory tables).
+// Old "Received" → "Completed" (these are already in the inventory tables).
+// Only a row whose status changes is queued: marking every Completed row sent
+// the whole table to the cloud with nothing new in it (PKMN-111).
 function kjrMigrateEbayStatuses(){
   const flag = 'pokeinv_ebay_status_migration_v1';
   if (localStorage.getItem(flag)) return;
@@ -1168,19 +1169,15 @@ function kjrMigrateEbayStatuses(){
     // Case-insensitive exact match so legacy imports like "received" or
     // "COMPLETED" (not just the exact-cased "Received"/"Completed") are
     // caught too - matches kjrIsActiveStatus's own case-insensitive check.
-    if (/^ordered$/i.test(r.status || '')) { r.status = 'Paid'; markDirty('ebayPurchases', r.id); changed++; }
-    if (/^received$/i.test(r.status || '') || /^completed$/i.test(r.status || '')) {
-      // Existing rows already classified as completed/received are historical
-      // - already counted in inventory. Mark them so the completion modal
-      // doesn't re-prompt for them, and standardise on "Completed".
-      r.status = 'Completed';
-      r._historical = true;
-      markDirty('ebayPurchases', r.id);
-      changed++;
-    }
+    const status = r.status || '';
+    const next = /^ordered$/i.test(status) ? 'Paid' : /^(?:received|completed)$/i.test(status) ? 'Completed' : status;
+    if (next === status) return;
+    r.status = next;
+    markDirty('ebayPurchases', r.id);
+    changed++;
   });
   if (changed) saveData();
-  localStorage.setItem(flag, '1');
+  _kjrSaveFlag(flag, '1');
 }
 
 // Compute Total SGD = USD × current rate + Freight SGD.

@@ -47,7 +47,7 @@ test('smoke: migrateEbayStatuses ran without corrupting the seed (legacy status 
   assert.strictEqual(localStorage.getItem('pokeinv_ebay_status_migration_v1'), '1', 'migration flag set so it only runs once');
 });
 
-test('smoke: a second legacy status ("Received") migrates to Completed + _historical', async () => {
+test('smoke: a second legacy status ("Received") migrates to Completed', async () => {
   const loaded = await loadApp({
     seed: { ebayPurchases: [{ id: 'eb_2', status: 'Received', product: 'Old Row' }] },
     fetch: emptyOwnerPull,
@@ -56,7 +56,7 @@ test('smoke: a second legacy status ("Received") migrates to Completed + _histor
   const { grab } = loaded;
   const { DB } = grab('DB');
   assert.strictEqual(DB.ebayPurchases[0].status, 'Completed');
-  assert.strictEqual(DB.ebayPurchases[0]._historical, true);
+  assert.strictEqual('_historical' in DB.ebayPurchases[0], false, 'nothing reads the old mark, so it is no longer set (PKMN-111)');
 });
 
 test('smoke: no npm deps, harness uses only node:vm/node:fs/node:path', async () => {

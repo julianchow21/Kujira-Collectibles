@@ -238,15 +238,14 @@ test('same-value: in a mixed batch only the identical rows go quiet and nothing 
   const unconflicted = { ...single('mix4'), name: 'Not In Conflict', marketPrice: 99 };
   const app = await hostedApp([same1, differs, same2, unconflicted]);
   for (const row of app.ctx.DB.singles) app.ctx.markDirty('singles', row.id, row);
-  answerConflicts(app, [
+  answerConflictsThenAccept(app, [
     conflict('mix1', serverData(same1), 4),
     conflict('mix2', { ...serverData(differs), marketPrice: 16 }, 4),
     conflict('mix3', serverData(same2), 4),
   ]);
 
-  await app.ctx._flushDirtyToSupabase();
+  const result = await app.ctx._flushDirtyToSupabase();
 
-  assert.equal(app.requests.length, 1);
   assert.equal(app.requests[0].operations.length, 4, 'all four rows went in one batch');
   const rows = id => app.ctx.DB.singles.find(row => row.id === id);
   for (const id of ['mix1', 'mix2', 'mix3']) {
@@ -261,12 +260,13 @@ test('same-value: in a mixed batch only the identical rows go quiet and nothing 
   const toasts = conflictToasts(app);
   assert.equal(toasts.length, 1);
   assert.ok(toasts[0].includes('Differs'));
-  assert.equal(rows('mix4').marketPrice, 99, 'the rejected batch leaves the unconflicted row as it was');
-  assert.equal(rows('mix4')._serverVersion, 3);
-  assert.equal(isDirty(app, 'singles', 'mix4'), true, 'and keeps it dirty for the next flush');
-  assert.ok(markerFor(app, 'singles', 'mix4'));
-  assert.equal(app.requests.length, 1, 'a batch with a real conflict is not sent again');
-  assert.equal(app.ctx._syncStatus, 'error', 'a real conflict keeps the error state');
+  assert.deepEqual(app.requests.slice(1).map(request => request.operations.map(op => op.id)), [['mix4']],
+    'the row the rejected batch did not commit goes again on its own, in the same flush (PKMN-111)');
+  assert.equal(rows('mix4').marketPrice, 99);
+  assert.equal(rows('mix4')._serverVersion, 4);
+  assert.equal(isDirty(app, 'singles', 'mix4'), false);
+  assert.equal(markerFor(app, 'singles', 'mix4'), null);
+  assert.equal(result.status, 'error', 'a real conflict still ends the flush as an error');
   assert.equal(writeFailureCode(app), 'version_conflict');
 });
 

@@ -2822,9 +2822,16 @@ function renderBoosterPacks(){
   };
 })();
 
+// kjrConfirm answers a second question "no" without showing it. A one-time prompt asked then would be saved as declined unseen,
+// so it waits for a later load.
+function _kjrQuestionOnScreen(){
+  const dlg = document.getElementById('kjr-confirm-dialog');
+  return !!(dlg && dlg.open);
+}
+
 // ═════════════ Auto-migrate BP rows out of Booster Boxes (one-time) ═════
 async function kjrMigrateBoxesToPacks(){
-  if (localStorage.getItem('kjr_packs_migrated_v1') === '1') return;
+  if (localStorage.getItem('kjr_packs_migrated_v1')) return; // '1' done, 'skipped' declined
   const boxes = DB.boosterBoxes || [];
   // BP marker = word-boundary BP, or name contains "pack" but not "package/packed/packing/backpack"
   const isPack = (name) => {
@@ -2836,6 +2843,7 @@ async function kjrMigrateBoxesToPacks(){
   const toMove = boxes.filter(b => isPack(b.product || b.name));
   if (!toMove.length) { localStorage.setItem('kjr_packs_migrated_v1', '1'); return; }
 
+  if (_kjrQuestionOnScreen()) return;
   if (!await kjrConfirm('Found ' + toMove.length + ' row' + (toMove.length===1?'':'s') + ' in Booster Boxes that look like Packs (name contains "BP" or "pack"). Move them to the new Booster Packs tab?', {ok:'Move to Packs'})) {
     localStorage.setItem('kjr_packs_migrated_v1', 'skipped');
     return;
@@ -2888,7 +2896,7 @@ async function kjrMigrateBoxesToPacks(){
 //   • Skips rows where the parser would produce an unnamed leftover.
 //   • Confirms with the user before mutating, with a preview of the changes.
 async function kjrReparseSlabNames(){
-  if (localStorage.getItem('kjr_slab_reparse_v1') === '1') return;
+  if (localStorage.getItem('kjr_slab_reparse_v1')) return; // '1' done, 'skipped' declined
   if (typeof parseSmartLine !== 'function') return;
   const slabs = DB.slabs || [];
   const slabRx = /\b(TAG|PSA|CGC|ACE|BGS)\s+(10|9\.5|9|8\.5|8|7|6|5)\b/i;
@@ -2911,6 +2919,7 @@ async function kjrReparseSlabNames(){
     return '• "' + esc(row.name) + '"\n     → "' + esc(parsed.name) + '"  +  ' + esc(tail);
   }).join('\n');
   const more = toFix.length > 6 ? '\n…and ' + (toFix.length - 6) + ' more' : '';
+  if (_kjrQuestionOnScreen()) return;
   if (!await kjrConfirm(
     'Found ' + toFix.length + ' slab row' + (toFix.length === 1 ? '' : 's') +
     ' with grader / grade / cert# still inside the name field.\n\n' +

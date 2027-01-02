@@ -12768,13 +12768,14 @@ function kjrOrderListingCandidates(candidates) {
   }).sort((a, b) => _kjrCompareCreationOrder(a.order, b.order)).map(entry => entry.candidate);
 }
 
-// ── Stale estimates (v3.85, slabs v4.16) ──
-// Two kinds of stored market price are not the price of the card on the row, so they must not count as money.
+// ── Stale estimates (v3.85, slabs v4.16, mislinked cards v4.20) ──
+// Three kinds of stored market price are not the price of the card on the row, so they must not count as money.
 // Singles: until v3.14 a non-English single was priced by a fuzzy PokemonPriceTracker name search, and a wrong card was easy to match. On
 // 21/10/2026 the live data held 48 available non-English singles carrying such a price, dated 28/05/2026 to 08/07/2026, one of them US$500.99
 // on a card that cost S$2. v3.14 removed the fallback, the stored price and its history entry stayed behind. The Japanese lane replaces
 // them when it finds one unique card.
 // Slabs (v4.16, PKMN-87): 39 live graded slabs carried the price of the RAW card. Each counts at cost until a graded price is found.
+// Mislinked cards (v4.20, PKMN-98): an ordinary Eevee 173 carried the price of the Pokemon Center printing (kjrHasOtherPrintingPrice).
 // This is a READ rule and nothing more. kjrIsStaleEstimate answers for a row, effectiveMarketInfo then values a stale row at its cost, and every
 // aggregate that reads a market price goes through one of the two. It never deletes or rewrites marketPrice or priceHistory, never marks a row
 // dirty and never saves, so nothing here can reach sync. The flag clears the ordinary way: a new history entry (a lane's, or a hand
@@ -12787,7 +12788,8 @@ function kjrOrderListingCandidates(candidates) {
 //   - is the legacy shape, a `ppt` key and no `unit`.
 // In both cases the stored price must still be the one that entry wrote. The edit form saves a typed price with no history entry, so a price that
 // differs from both the entry's price (SGD) and its ppt (USD) by more than S$1 is the owner's and counts. An entry carrying neither number can not
-// be compared and is taken as the writer. English singles price from TCGdex and sealed rows are priced by hand, neither is this problem.
+// be compared and is taken as the writer. Apart from mislinked cards, English singles price from TCGdex, and sealed rows (ETBs, boxes, packs)
+// are priced by hand, neither is this problem.
 function _kjrIsSlabRow(i) { return !!(i.grader || _kjrSlabGrade(i)); }
 function kjrIsStaleEstimate(i) {
   const UNTIL = '2026-07-08'; // inside the function, not a top-level const: this is read while the page is still loading
@@ -12798,7 +12800,7 @@ function kjrIsStaleEstimate(i) {
   const source = String(last.source == null ? '' : last.source).trim().toUpperCase();
   if (_kjrIsSlabRow(i)) {
     if (source !== 'PPT' && !source.startsWith('TCGDEX')) return false;
-  } else {
+  } else if (!kjrHasOtherPrintingPrice(i)) {
     const lang = String(i.language == null ? 'EN' : i.language).trim().toUpperCase() || 'EN';
     if (lang === 'EN') return false;
     const legacy = Object.prototype.hasOwnProperty.call(last, 'ppt') && !last.unit;
@@ -13921,6 +13923,8 @@ function _mktEmptyCellTitle(item) {
   if (item.marketPrice && !stale) return ''; // has a price, no explanation needed
   const isSlab = _kjrIsSlabRow(item); // "PSA 10" typed into the grade field alone is a slab too
   if (stale && isSlab) return 'The stored price is a raw card price that is not counted'; // v4.16, any language
+  if (stale && kjrHasOtherPrintingPrice(item)) return 'The stored price is a Pokémon Center price that is not counted';
+  if (!isSlab && item._tcgdexMissDate && !item.marketPrice && kjrMislinkedCard(item.tcgdexId)) return 'No price found for this printing, type one by hand';
   const lang = (item.language||'EN').toString().trim().toUpperCase();
   const isEnglish = lang === 'EN' || lang === '';
   if (!isSlab && kjrIsCustomCard(item)) return 'Custom card, price by hand (no auto-match)'; // the owner's own reason wins
@@ -14644,7 +14648,7 @@ function renderSingles() {
     // existing blank-cell + reason-title behaviour.
     const mktInfo = effectiveMarketInfo(i);
     const mktCellTitle = (mktInfo.isEstimate && mktInfo.value > 0)
-      ? (mktInfo.stale ? 'Estimated from cost price, the stored price is an old PokemonPriceTracker match that is not counted' : 'Estimated from cost price, no market price set')
+      ? (mktInfo.stale ? 'Estimated from cost price, the stored price is ' + (kjrHasOtherPrintingPrice(i) ? 'a Pokémon Center price' : 'an old PokemonPriceTracker match') + ' that is not counted' : 'Estimated from cost price, no market price set')
       : _mktEmptyCellTitle(i);
     const mktDisplay = mktInfo.value > 0
       ? ((mktInfo.isEstimate ? '~$' : '$') + Math.round(mktInfo.value))
@@ -16323,7 +16327,7 @@ function renderSlabs() {
     // see effectiveMarketInfo). Mirrors the singles marketPrice cell so the
     // two tables agree on unpriced-row treatment (F2).
     const mktInfo = effectiveMarketInfo(i);
-    const staleWhat = _kjrIsSlabRow(i) ? 'a raw card price' : 'an old PokemonPriceTracker match'; // a row with no grader follows the singles rule
+    const staleWhat = _kjrIsSlabRow(i) ? 'a raw card price' : (kjrHasOtherPrintingPrice(i) ? 'a Pokémon Center price' : 'an old PokemonPriceTracker match'); // a row with no grader follows the singles rule
     const mktCellTitle = (mktInfo.isEstimate && mktInfo.value > 0)
       ? (mktInfo.stale ? 'Estimated from cost price, the stored price is ' + staleWhat + ' that is not counted' : 'Estimated from cost price, no market price set')
       : _mktEmptyCellTitle(i);
@@ -20001,6 +20005,46 @@ function _isReverseHoloName(name) {
   return /(?:^|[^a-z])rh(?![a-z])|reverse|rev[\s-]?holo/i.test(String(name || ''));
 }
 
+// ── Mislinked cards (PKMN-98) ──
+// TCGdex's top-level TCGplayer price for these card ids can belong to the other printing, so they are priced by TCGplayer product id or
+// not at all. One line per card. Only the product id is trusted: on svp-173 TCGdex's own pokemon-center stamp sits on the ordinary product.
+// A function and not a top-level constant, kjrIsStaleEstimate reads it while the page is still loading.
+function kjrMislinkedCard(id) {
+  const cards = {
+    'svp-173': { ordinary: 610758, pokemonCentre: 610757 }, // Eevee 173
+  };
+  const key = String(id || '').trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(cards, key) ? cards[key] : null;
+}
+// "Pokemon Center" or "Pokemon Centre" anywhere in the name, with or without the accent, in any letter case
+function kjrIsPokemonCentreName(name) {
+  return /pokemon[\s-]*cent(?:er|re)/i.test(String(name || '').normalize('NFD').replace(/[\u0300-\u036f]/g, ''));
+}
+// The history source of a mislinked card's price names the product it came from, that is what tells it apart from a price stored before this
+function _kjrProductSource(productId) { return 'TCGdex (TCGplayer #' + productId + ')'; }
+// One product's market price in USD, wherever the card payload lists it, or null
+function _kjrTcgplayerProductUsd(data, productId, name) {
+  const finishes = _isReverseHoloName(name) ? ['reverse-holofoil', 'holofoil', 'normal'] : ['holofoil', 'normal', 'reverse-holofoil'];
+  const printings = Array.isArray(data.variants_detailed) ? data.variants_detailed : [];
+  for (const holder of [data, ...printings]) {
+    const tp = holder && holder.pricing && holder.pricing.tcgplayer;
+    if (!tp) continue;
+    const hit = finishes.map(k => tp[k]).find(b => b && b.productId === productId && typeof b.marketPrice === 'number' && b.marketPrice > 0);
+    if (hit) return hit.marketPrice;
+  }
+  return null;
+}
+// Is the row's latest price a TCGplayer one of a mislinked card that does not name the ordinary printing, on a row that is the ordinary one?
+// Cardmarket and typed prices are not judged. kjrIsStaleEstimate still checks that the stored price is the one this entry wrote.
+function kjrHasOtherPrintingPrice(item) {
+  const card = kjrMislinkedCard(item && item.tcgdexId);
+  if (!card || kjrIsPokemonCentreName(item.name)) return false;
+  const hist = Array.isArray(item.priceHistory) ? item.priceHistory : [];
+  const last = hist[hist.length - 1];
+  const source = String((last && last.source) || '').trim().toUpperCase();
+  return source.startsWith('TCGDEX (TCGPLAYER') && source !== _kjrProductSource(card.ordinary).toUpperCase();
+}
+
 // ── TCGdex answers: "no match" versus "could not tell" ──
 // A card TCGdex has no answer for is a miss (the lane stamps it so it is not asked again today). A request that never got an answer
 // says nothing about the card: the fetch threw (offline, DNS, TLS, CORS), it timed out, or TCGdex answered a status that means "not
@@ -20060,6 +20104,14 @@ async function fetchPriceFromTcgdex(item) {
     const pricing = data.pricing;
 
     const isJpCn = lang === 'ja' || lang === 'zh-tw';
+    // A mislinked card takes its own printing's price or none: no other product, no Cardmarket, and no PPT name search (noFallback)
+    const mislinked = !isJpCn && kjrMislinkedCard(id);
+    if (mislinked) {
+      const productId = kjrIsPokemonCentreName(item.name) ? mislinked.pokemonCentre : mislinked.ordinary;
+      const usd = _kjrTcgplayerProductUsd(data, productId, item.name);
+      if (!usd) return { error: 'no price for this printing', noFallback: true };
+      return { priceUsd: usd, unit: 'USD', source: _kjrProductSource(productId), confidence: 'high', creditsUsed: 0 };
+    }
     if (!isJpCn) {
       // EN: TCGplayer USD first. Normal precedence is holofoil → normal →
       // reverse-holofoil; a name flagged reverse-holo swaps in
@@ -20980,7 +21032,7 @@ async function fetchMarketPrice(descriptor) {
         sgdRate: rate
       };
     }
-    if (tcgdexOnly) {
+    if (tcgdexOnly || tcgdexRes.noFallback) {
       // Free-lane caller: TCGdex missed and PPT must NOT be tried. Return a
       // clean unpriced result - zero PPT calls, zero credits, card stays
       // flagged unresolved/unpriced until fixed or re-tried.

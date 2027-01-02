@@ -5441,7 +5441,7 @@ function kjrInspectListed(item) {
 function kjrInspectSourceText(source) {
   var s = String(source == null ? '' : source).trim();
   if (!s) return '';
-  if (/^TCGdex \(TCGplayer\)$/i.test(s)) return 'TCGplayer market via TCGdex';
+  if (/^TCGdex \(TCGplayer( #\d+)?\)$/i.test(s)) return 'TCGplayer market via TCGdex'; // a mislinked card's source names its product
   if (/^TCGdex \(Cardmarket\)$/i.test(s)) return 'Cardmarket trend via TCGdex';
   if (/^manual$/i.test(s)) return 'Manual price';
   if (/^PPT \(Japanese\)$/i.test(s)) return 'TCGplayer market (Japanese) via PokemonPriceTracker';
@@ -5461,7 +5461,8 @@ function kjrInspectPriceLine(table, item, now) {
   // a stored price that is not counted (kjrIsStaleEstimate), so the line says why: a raw card price on a graded slab (v4.16), or an old
   // fuzzy PokemonPriceTracker match on a non-English single (v3.85)
   if (typeof kjrIsStaleEstimate === 'function' && kjrIsStaleEstimate(item)) {
-    return _kjrIsSlabRow(item) ? 'Raw card price, counted at cost until a graded price is found'
+    if (_kjrIsSlabRow(item)) return 'Raw card price, counted at cost until a graded price is found';
+    return kjrHasOtherPrintingPrice(item) ? 'Pokémon Center price, counted at cost until this printing is priced'
       : 'Old PokemonPriceTracker match, counted at cost until it is priced again';
   }
   if (last && typeof last === 'object') {

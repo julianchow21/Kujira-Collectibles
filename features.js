@@ -891,7 +891,7 @@ function kjrOpenEtbModal(idOrItem){
   // containing '&#39;' when inlined into an onclick attribute) - resolve to
   // the live DB record here. A plain object is still accepted defensively.
   let item;
-  if (isNew) item = { id: kjrId('etb'), status:'In Stock', condition:'Mint', date:new Date().toISOString().slice(0,10) };
+  if (isNew) item = { id: kjrId('etb'), status:'In Stock', condition:'Mint', date:kjrLocalDay() };
   else if (typeof idOrItem === 'string') item = (DB.etbs || []).find(r => r.id === idOrItem) || { id: idOrItem };
   else item = idOrItem;
   kjrOpenModal({ dbKey:'etbs', singular:'ETB', fields:KJR_ETB_FIELDS, item, isNew, after:renderEtbs });
@@ -1061,7 +1061,7 @@ function kjrOpenBbModal(idOrItem){
   // containing '&#39;' when inlined into an onclick attribute) - resolve to
   // the live DB record here. A plain object is still accepted defensively.
   let item;
-  if (isNew) item = { id: kjrId('bb'), status:'Unopened Stock', date:new Date().toISOString().slice(0,10), qty:1 };
+  if (isNew) item = { id: kjrId('bb'), status:'Unopened Stock', date:kjrLocalDay(), qty:1 };
   else if (typeof idOrItem === 'string') item = (DB.boosterBoxes || []).find(r => r.id === idOrItem) || { id: idOrItem };
   else item = idOrItem;
   kjrOpenModal({ dbKey:'boosterBoxes', singular:'Booster Box', fields:KJR_BB_FIELDS, item, isNew, after:renderBoosterBoxes });
@@ -1325,7 +1325,7 @@ function kjrOpenEbayModal(idOrItem){
   // containing '&#39;' when inlined into an onclick attribute). A plain
   // object is still accepted defensively (e.g. any future caller).
   let item;
-  if (isNew) item = { id: kjrId('eb'), status:'Paid', date:new Date().toISOString().slice(0,10), declared:'No' };
+  if (isNew) item = { id: kjrId('eb'), status:'Paid', date:kjrLocalDay(), declared:'No' };
   else if (typeof idOrItem === 'string') item = { id: idOrItem };
   else item = idOrItem;
   // Resolve to the live DB record on edit so changes persist.
@@ -1343,7 +1343,7 @@ function kjrOpenEbayModal(idOrItem){
   // Convert stored "D MMM YYYY" → "YYYY-MM-DD" so the date input populates.
   // Existing blank or invalid dates stay blank. New purchases keep today's
   // default, so editing another field cannot invent a purchase date.
-  const dateIso = _kjrDateToIso(target.date) || (isNew ? new Date().toISOString().slice(0,10) : '');
+  const dateIso = _kjrDateToIso(target.date) || (isNew ? kjrLocalDay() : '');
   // Field blocks. Status and Freight only show when editing an existing
   // purchase - a new purchase sets status via the pipeline and freight inline
   // in the table, so the Add form stays to the essentials.
@@ -2590,7 +2590,7 @@ async function kjrConfirmCompletion(){
     }
     p = _kjrReviewedCompletionRow(ctx);
     if (!p) return;
-    const today = new Date().toISOString().slice(0,10);
+    const today = kjrLocalDay();
     const norm = (table, raw) => (typeof normalizeRecord === 'function') ? normalizeRecord(table, raw) : raw;
     const newIds = [];
     const stagedInventory = [];
@@ -2746,7 +2746,7 @@ function kjrOpenBpModal(idOrItem){
   // containing '&#39;' when inlined into an onclick attribute) - resolve to
   // the live DB record here. A plain object is still accepted defensively.
   let item;
-  if (isNew) item = { id: kjrId('bp'), status:'Sealed', date:new Date().toISOString().slice(0,10), qty:1 };
+  if (isNew) item = { id: kjrId('bp'), status:'Sealed', date:kjrLocalDay(), qty:1 };
   else if (typeof idOrItem === 'string') item = (DB.boosterPacks || []).find(r => r.id === idOrItem) || { id: idOrItem };
   else item = idOrItem;
   kjrOpenModal({ dbKey:'boosterPacks', singular:'Booster Pack', fields:KJR_BP_FIELDS, item, isNew, after:renderBoosterPacks });

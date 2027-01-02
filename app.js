@@ -11388,7 +11388,7 @@ async function maybeRunDailyAutoVersion() {
   try {
     await _flushPendingVersionUploads();
     if (!SYNCED_TABLES.some(table => (DB[_dbKey(table)] || []).length)) return;
-    const today = new Date().toISOString().slice(0, 10);
+    const today = kjrLocalDay();
     if (localStorage.getItem(AUTO_VER_KEY) === today) return;
     const name = 'Auto · ' + today;
     if (!await _saveVersionWithName(name)) return;
@@ -11640,7 +11640,7 @@ async function markStatus(table, id, status) {
     let displayName = item.name + (item.grader ? ' (' + item.grader + ' ' + item.grade + ')' : '');
     if (usingDup) displayName += '  · selling highest-cost copy (S$' + (parseFloat(item.costPrice)||0).toFixed(0) + ')';
     document.getElementById('qs-name').textContent = displayName;
-    document.getElementById('qs-date').value = new Date().toISOString().slice(0,10);
+    document.getElementById('qs-date').value = kjrLocalDay();
     document.getElementById('qs-buyer').value = '';
     document.getElementById('qs-cost').value = item.costPrice || '';
     // Pre-fill the "Total Collected" with the best available market/list price

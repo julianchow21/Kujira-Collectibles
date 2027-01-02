@@ -14807,6 +14807,15 @@ function _kjrRerenderTable(table) {
   if (fn && typeof window[fn] === 'function') window[fn]();
 }
 
+// The history entry of a market price the owner typed, in a table cell (updateField) or a form (PKMN-103). A blank price adds none.
+// The array is replaced, not pushed to: a form's new row still shares it with the stored row until the save goes through.
+function kjrAddTypedPriceHistory(table, item, val) {
+  if (!val || isNaN(parseFloat(val))) return;
+  const entry = { date: new Date().toISOString().slice(0,10), price: parseFloat(val), source: 'manual' };
+  if (table === 'boosterBoxes' || table === 'boosterPacks') entry.per = 'unit'; // typed under "Market (each)", kjrSealedPriceReview reads it
+  item.priceHistory = (item.priceHistory || []).concat(entry).slice(-PRICE_HISTORY_MAX);
+}
+
 function updateField(table, id, field, val) {
   const arr = DB[table];
   const item = arr.find(i => i.id === id);
@@ -14833,14 +14842,7 @@ function updateField(table, id, field, val) {
   // of one the owner rejected, are settled, so both go. The markDirty below syncs the deletion. A value identical to the stored one returned
   // above, so it never gets here. The sealed tables never carry either key, deleting an absent one is nothing.
   if (field === 'marketPrice') { delete item.priceHold; delete item.priceHoldRejected; }
-  // Record price history whenever marketPrice is manually updated
-  if (field === 'marketPrice' && val && !isNaN(parseFloat(val))) {
-    if (!item.priceHistory) item.priceHistory = [];
-    const entry = { date: new Date().toISOString().slice(0,10), price: parseFloat(val), source: 'manual' };
-    if (table === 'boosterBoxes' || table === 'boosterPacks') entry.per = 'unit'; // typed under "Market (each)", kjrSealedPriceReview reads it
-    item.priceHistory.push(entry);
-    if (item.priceHistory.length > PRICE_HISTORY_MAX) item.priceHistory = item.priceHistory.slice(-PRICE_HISTORY_MAX);
-  }
+  if (field === 'marketPrice') kjrAddTypedPriceHistory(table, item, val);
   markDirty(table, id);
   saveData();
   if (field === 'marketPrice' && (table === 'boosterBoxes' || table === 'boosterPacks')) kjrSealedPriceRefresh(table, item);
@@ -16140,6 +16142,7 @@ function _saveSingleNow(id) {
       // clearing the field back to blank drops it too so a future auto-
       // resolve isn't shown against a stale label.
       if (norm.tcgdexId && norm.tcgdexId === before.tcgdexId) norm._tcgdexResolvedName = before._tcgdexResolvedName;
+      if (_modalMarketPriceEdited(norm, before)) kjrAddTypedPriceHistory('singles', norm, String(norm.marketPrice));
     }
     const modalCachePayload = _modalCachePayload(_modalEditContexts.singles, 'singles', id, norm);
     if (!modalCachePayload) {
@@ -16172,6 +16175,7 @@ function _saveSingleNow(id) {
     return;
   } else {
     snapshotForUndo();
+    kjrAddTypedPriceHistory('singles', norm, String(norm.marketPrice));
     kjrStampCreatedMetadata(norm, 'singles');
     DB.singles.push(norm);
     if (typeof _pinRecentlyAdded === 'function') _pinRecentlyAdded('singles', norm.id);
@@ -16503,6 +16507,7 @@ function _saveSlabNow(id) {
       _preserveUnreadableModalDate(norm, DB.slabs[editIndex], 'dateListed', _slListed);
       // Same confirm-name carry-over rule as saveSingle.
       if (norm.tcgdexId && norm.tcgdexId === beforeSlab.tcgdexId) norm._tcgdexResolvedName = beforeSlab._tcgdexResolvedName;
+      if (_modalMarketPriceEdited(norm, beforeSlab)) kjrAddTypedPriceHistory('slabs', norm, String(norm.marketPrice));
     }
     const modalCachePayload = _modalCachePayload(_modalEditContexts.slabs, 'slabs', id, norm);
     if (!modalCachePayload) {
@@ -16534,6 +16539,7 @@ function _saveSlabNow(id) {
     return;
   } else {
     snapshotForUndo();
+    kjrAddTypedPriceHistory('slabs', norm, String(norm.marketPrice));
     kjrStampCreatedMetadata(norm, 'slabs');
     DB.slabs.push(norm);
     if (typeof _pinRecentlyAdded === 'function') _pinRecentlyAdded('slabs', norm.id);

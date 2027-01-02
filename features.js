@@ -807,6 +807,8 @@ function kjrSaveModal(){
       if (c.computed > 0) target.totalSgd = c.computed;
     }
   }
+  // A market price typed in this form is recorded as one typed in the table is (PKMN-103), a save that leaves it as it was records nothing
+  if (isNew || _modalMarketPriceEdited(target, beforeKjr)) kjrAddTypedPriceHistory(dbKey, target, String(target.marketPrice ?? ''));
   if (isNew) {
     kjrStampCreatedMetadata(target, dbKey);
     DB[dbKey].push(target);

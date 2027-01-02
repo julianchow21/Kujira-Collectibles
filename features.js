@@ -807,6 +807,8 @@ function kjrSaveModal(){
       if (c.computed > 0) target.totalSgd = c.computed;
     }
   }
+  // A market price typed in this form is recorded as one typed in the table is (PKMN-103), a save that leaves it as it was records nothing
+  if (isNew || _modalMarketPriceEdited(target, beforeKjr)) kjrAddTypedPriceHistory(dbKey, target, String(target.marketPrice ?? ''));
   if (isNew) {
     kjrStampCreatedMetadata(target, dbKey);
     DB[dbKey].push(target);
@@ -891,7 +893,7 @@ function kjrOpenEtbModal(idOrItem){
   // containing '&#39;' when inlined into an onclick attribute) - resolve to
   // the live DB record here. A plain object is still accepted defensively.
   let item;
-  if (isNew) item = { id: kjrId('etb'), status:'In Stock', condition:'Mint', date:new Date().toISOString().slice(0,10) };
+  if (isNew) item = { id: kjrId('etb'), status:'In Stock', condition:'Mint', date:kjrLocalDay() };
   else if (typeof idOrItem === 'string') item = (DB.etbs || []).find(r => r.id === idOrItem) || { id: idOrItem };
   else item = idOrItem;
   kjrOpenModal({ dbKey:'etbs', singular:'ETB', fields:KJR_ETB_FIELDS, item, isNew, after:renderEtbs });
@@ -1061,7 +1063,7 @@ function kjrOpenBbModal(idOrItem){
   // containing '&#39;' when inlined into an onclick attribute) - resolve to
   // the live DB record here. A plain object is still accepted defensively.
   let item;
-  if (isNew) item = { id: kjrId('bb'), status:'Unopened Stock', date:new Date().toISOString().slice(0,10), qty:1 };
+  if (isNew) item = { id: kjrId('bb'), status:'Unopened Stock', date:kjrLocalDay(), qty:1 };
   else if (typeof idOrItem === 'string') item = (DB.boosterBoxes || []).find(r => r.id === idOrItem) || { id: idOrItem };
   else item = idOrItem;
   kjrOpenModal({ dbKey:'boosterBoxes', singular:'Booster Box', fields:KJR_BB_FIELDS, item, isNew, after:renderBoosterBoxes });
@@ -1325,7 +1327,7 @@ function kjrOpenEbayModal(idOrItem){
   // containing '&#39;' when inlined into an onclick attribute). A plain
   // object is still accepted defensively (e.g. any future caller).
   let item;
-  if (isNew) item = { id: kjrId('eb'), status:'Paid', date:new Date().toISOString().slice(0,10), declared:'No' };
+  if (isNew) item = { id: kjrId('eb'), status:'Paid', date:kjrLocalDay(), declared:'No' };
   else if (typeof idOrItem === 'string') item = { id: idOrItem };
   else item = idOrItem;
   // Resolve to the live DB record on edit so changes persist.
@@ -1343,7 +1345,7 @@ function kjrOpenEbayModal(idOrItem){
   // Convert stored "D MMM YYYY" → "YYYY-MM-DD" so the date input populates.
   // Existing blank or invalid dates stay blank. New purchases keep today's
   // default, so editing another field cannot invent a purchase date.
-  const dateIso = _kjrDateToIso(target.date) || (isNew ? new Date().toISOString().slice(0,10) : '');
+  const dateIso = _kjrDateToIso(target.date) || (isNew ? kjrLocalDay() : '');
   // Field blocks. Status and Freight only show when editing an existing
   // purchase - a new purchase sets status via the pipeline and freight inline
   // in the table, so the Add form stays to the essentials.
@@ -2590,7 +2592,7 @@ async function kjrConfirmCompletion(){
     }
     p = _kjrReviewedCompletionRow(ctx);
     if (!p) return;
-    const today = new Date().toISOString().slice(0,10);
+    const today = kjrLocalDay();
     const norm = (table, raw) => (typeof normalizeRecord === 'function') ? normalizeRecord(table, raw) : raw;
     const newIds = [];
     const stagedInventory = [];
@@ -2746,7 +2748,7 @@ function kjrOpenBpModal(idOrItem){
   // containing '&#39;' when inlined into an onclick attribute) - resolve to
   // the live DB record here. A plain object is still accepted defensively.
   let item;
-  if (isNew) item = { id: kjrId('bp'), status:'Sealed', date:new Date().toISOString().slice(0,10), qty:1 };
+  if (isNew) item = { id: kjrId('bp'), status:'Sealed', date:kjrLocalDay(), qty:1 };
   else if (typeof idOrItem === 'string') item = (DB.boosterPacks || []).find(r => r.id === idOrItem) || { id: idOrItem };
   else item = idOrItem;
   kjrOpenModal({ dbKey:'boosterPacks', singular:'Booster Pack', fields:KJR_BP_FIELDS, item, isNew, after:renderBoosterPacks });
@@ -2820,9 +2822,16 @@ function renderBoosterPacks(){
   };
 })();
 
+// kjrConfirm answers a second question "no" without showing it. A one-time prompt asked then would be saved as declined unseen,
+// so it waits for a later load.
+function _kjrQuestionOnScreen(){
+  const dlg = document.getElementById('kjr-confirm-dialog');
+  return !!(dlg && dlg.open);
+}
+
 // ═════════════ Auto-migrate BP rows out of Booster Boxes (one-time) ═════
 async function kjrMigrateBoxesToPacks(){
-  if (localStorage.getItem('kjr_packs_migrated_v1') === '1') return;
+  if (localStorage.getItem('kjr_packs_migrated_v1')) return; // '1' done, 'skipped' declined
   const boxes = DB.boosterBoxes || [];
   // BP marker = word-boundary BP, or name contains "pack" but not "package/packed/packing/backpack"
   const isPack = (name) => {
@@ -2834,6 +2843,7 @@ async function kjrMigrateBoxesToPacks(){
   const toMove = boxes.filter(b => isPack(b.product || b.name));
   if (!toMove.length) { localStorage.setItem('kjr_packs_migrated_v1', '1'); return; }
 
+  if (_kjrQuestionOnScreen()) return;
   if (!await kjrConfirm('Found ' + toMove.length + ' row' + (toMove.length===1?'':'s') + ' in Booster Boxes that look like Packs (name contains "BP" or "pack"). Move them to the new Booster Packs tab?', {ok:'Move to Packs'})) {
     localStorage.setItem('kjr_packs_migrated_v1', 'skipped');
     return;
@@ -2886,7 +2896,7 @@ async function kjrMigrateBoxesToPacks(){
 //   • Skips rows where the parser would produce an unnamed leftover.
 //   • Confirms with the user before mutating, with a preview of the changes.
 async function kjrReparseSlabNames(){
-  if (localStorage.getItem('kjr_slab_reparse_v1') === '1') return;
+  if (localStorage.getItem('kjr_slab_reparse_v1')) return; // '1' done, 'skipped' declined
   if (typeof parseSmartLine !== 'function') return;
   const slabs = DB.slabs || [];
   const slabRx = /\b(TAG|PSA|CGC|ACE|BGS)\s+(10|9\.5|9|8\.5|8|7|6|5)\b/i;
@@ -2909,6 +2919,7 @@ async function kjrReparseSlabNames(){
     return '• "' + esc(row.name) + '"\n     → "' + esc(parsed.name) + '"  +  ' + esc(tail);
   }).join('\n');
   const more = toFix.length > 6 ? '\n…and ' + (toFix.length - 6) + ' more' : '';
+  if (_kjrQuestionOnScreen()) return;
   if (!await kjrConfirm(
     'Found ' + toFix.length + ' slab row' + (toFix.length === 1 ? '' : 's') +
     ' with grader / grade / cert# still inside the name field.\n\n' +

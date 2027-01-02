@@ -184,7 +184,7 @@ test('ebay-pipeline: editing another field keeps an existing blank date blank, w
 test('ebay-pipeline: a new eBay purchase still defaults its date to today', async () => {
   const { ctx, document } = await loadApp();
   ctx.kjrOpenEbayModal();
-  const today = new Date().toISOString().slice(0, 10);
+  const today = ctx.kjrLocalDay();
   const html = document.getElementById('kjr-modal-fields').innerHTML;
   assert.match(html, new RegExp('data-k="date" type="date" value="' + today + '"'));
 });
